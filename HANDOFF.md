@@ -7,7 +7,7 @@ Last updated **30 Nov 2026**. Read this first when picking the project up. For u
 | Item | State |
 |---|---|
 | Code | Branch `rebuild/quant-trade-tracker`, pushed. Commits `a9b24ef` (rebuild) and `be59c76` (login and Render support), plus this docs commit |
-| Pull request | https://github.com/SandulaVinay/trade-tracker/pull/1 into `main`: **open, mergeable, not merged**. `main` still has the old Node "Trade Pulse" app |
+| Pull requests | PR #1 (rebuild) and the 30 Nov follow-up PR (strategy rules + dashboard redesign) are **merged into `main`**. The branch `rebuild/quant-trade-tracker` is kept because Render deploys from it |
 | Tests | `python -m pytest -q` gives **55 passed** (all offline) |
 | Live site | https://trade-tracker-nse.onrender.com: Render **free** Web Service `trade-tracker-nse` (id `srv-dc28hlt6e07s73b32rlg`, Ohio), deployed from the branch above. Login: any username plus `TT_PASSWORD` from the service's Environment tab |
 | Other Render service | `ttd-1` (Docker) already existed in the account; untouched |
@@ -90,10 +90,9 @@ python -m pytest -q                   # 55 tests, offline
 2. Run `python scripts/export_seed.py`.
 3. Commit `seed/backtests.json` and push. Render redeploys from `rebuild/quant-trade-tracker` and imports it on first start.
 
-**If `main` is merged:** the live service still deploys from `rebuild/quant-trade-tracker`. Switch its branch in Render → Settings if the feature branch is deleted.
+**Deploy branch:** the live service deploys from `rebuild/quant-trade-tracker`, not `main`. Keep that branch, or switch the branch in Render → Settings before deleting it.
 
 ## Suggested next steps
 
 1. Run the local app every evening, or leave it running, and paper-trade for 30+ calls before risking money. Then compare live expectancy with the backtest in the Calls tab.
 2. Decide on the live site: add a keep-alive ping (free, no persistence guarantee) or a paid instance with a disk (persistent).
-3. Review and merge PR #1 when happy.
