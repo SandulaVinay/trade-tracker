@@ -8,7 +8,7 @@ Last updated **30 Nov 2026**. Read this first when picking the project up. For u
 |---|---|
 | Code | Branch `rebuild/quant-trade-tracker`, pushed. Commits `a9b24ef` (rebuild) and `be59c76` (login and Render support), plus this docs commit |
 | Pull requests | PR #1 (rebuild) and the 30 Nov follow-up PR (strategy rules + dashboard redesign) are **merged into `main`**. The branch `rebuild/quant-trade-tracker` is kept because Render deploys from it |
-| Tests | `python -m pytest -q` gives **55 passed** (all offline) |
+| Tests | `python -m pytest -q` gives **57 passed** (all offline) |
 | Live site | https://trade-tracker-nse.onrender.com: Render **free** Web Service `trade-tracker-nse` (id `srv-dc28hlt6e07s73b32rlg`, Ohio), deployed from the branch above. Login: any username plus `TT_PASSWORD` from the service's Environment tab |
 | Other Render service | `ttd-1` (Docker) already existed in the account; untouched |
 | Local copy | Full history Jan 2020 – 30 Nov 2026 in `data/tracker.db` (~570 MB, git-ignored). **The local app is not running now.** Start it with `python -m tt.app` |
@@ -82,7 +82,7 @@ python -m tt.data_sync                # catch up NSE history manually
 ```
 
 ```powershell
-python -m pytest -q                   # 55 tests, offline
+python -m pytest -q                   # 57 tests, offline
 ```
 
 **Refreshing the live site's backtest results:**

@@ -210,4 +210,4 @@ HANDOFF.md  project status, decisions, open items and next steps
 python -m pytest -q
 ```
 
-55 tests: core calculations (charges, tax, trade-plan levels, expiry, confidence, corporate actions, price cross-check, password gate, synthetic backtest, relative strength, quality check, portfolio caps) and offline end-to-end API and tracker flows. The tests never touch the network or the real database.
+57 tests: core calculations (charges, tax, trade-plan levels, expiry, confidence, corporate actions, price cross-check, password gate, synthetic backtest, relative strength, quality check, portfolio caps, live-trade target booking, averaging guard) and offline end-to-end API and tracker flows. The tests never touch the network or the real database.

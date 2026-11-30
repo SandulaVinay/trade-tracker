@@ -592,7 +592,7 @@ async function openCall(id) {
     <div class="actions">
       ${planned ? `<button type="button" class="btn btn-good" data-c="bought">I bought it</button><button type="button" class="btn btn-danger" data-c="skip">Skip</button>` : ""}
       ${open ? `<button type="button" class="btn" data-c="sold">I sold</button>` : ""}
-      ${open && !c.averaged ? `<button type="button" class="btn" data-c="average">I added more</button>` : ""}
+      ${open && c.average_ok ? `<button type="button" class="btn" data-c="average">I added more</button>` : ""}
       ${open && c.mode !== "live" ? `<button type="button" class="btn btn-quiet" data-c="live" title="Stop simulating; you'll log real fills">I hold this for real</button>` : ""}
       <button type="button" class="btn btn-quiet" id="cPdf">Download PDF</button>
     </div>

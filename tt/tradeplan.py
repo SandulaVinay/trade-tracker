@@ -12,6 +12,22 @@ from .config import (AVERAGE_MAX_TRANCHES, BUY_ZONE_ATR, CHASE_ATR, MAX_POSITION
                      TRAIL_ATR)
 
 
+EXIT_LINES = [
+    f"Trail the rest: raise the stop to (highest close since entry - {TRAIL_ATR}x ATR) whenever that is higher; "
+    "the position exits when the price trades at or below the stop.",
+    "Exit fully on: the trailing stop, or a verified red-flag NSE filing.",
+]
+
+
+def fix_exit_text(plan: dict) -> bool:
+    """Plans saved before 30 Nov 2026 promised a 50-DMA exit that no rule applies. Rewrite those lines."""
+    up = plan.get("if_up") or []
+    if any("50-DMA" in x for x in up):
+        plan["if_up"] = [x for x in up if not x.startswith(("Trail the rest", "Exit fully on"))] + EXIT_LINES
+        return True
+    return False
+
+
 def r2(x):
     return None if x is None or (isinstance(x, float) and not np.isfinite(x)) else round(float(x), 2)
 
@@ -85,8 +101,7 @@ def build(symbol: str, name: str, row: dict, stats: dict | None, capital: float,
         "if_up": [
             f"Sell {T1_BOOK_FRACTION:.0%} at Target 1 Rs {t1} and move the stop to your entry price (breakeven).",
             f"Sell another {T1_BOOK_FRACTION:.0%} at Target 2 Rs {t2}.",
-            f"Trail the rest: exit on a close below (highest close since entry - {TRAIL_ATR}x ATR).",
-            "Exit fully on: trailing-stop close, a verified red-flag NSE filing, or close below the 50-DMA.",
+            *EXIT_LINES,
         ],
         "if_down": [
             "First classify the fall (the tracker does this daily): market-wide, sector-wide or stock-specific.",
