@@ -114,8 +114,10 @@ def update_all(red_flag_check: bool = True) -> dict:
         start_i = bisect.bisect_right(dates, call["last_date"] or call["signal_date"])
         # Position of the signal session (last session on or before the signal date).
         signal_i = bisect.bisect_right(dates, call["signal_date"]) - 1
+        last_i = None
         for i in range(max(start_i, 1), len(dates)):
             d = dates[i]
+            last_i = i
             o, h, l, c = (float(x[sym].iloc[i]) for x in (p.open, p.high, p.low, p.close))
             if not np.isfinite(c):
                 continue
@@ -213,6 +215,9 @@ def update_all(red_flag_check: bool = True) -> dict:
                 call["notes"] = json.dumps(flag)
         if call["status"] in ("open", "planned"):
             _upd(call["id"], last_date=dates[-1], last_price=float(p.raw_close[sym].iloc[-1]))
+        elif call["status"] in ("closed", "expired") and last_i is not None:
+            # the call ended during this walk: record the session it ended on, not the previous bar
+            _upd(call["id"], last_date=dates[last_i], last_price=float(p.raw_close[sym].iloc[last_i]))
         n += 1
     # red-flag check for open positions (Tier-1 filings)
     if red_flag_check:
@@ -228,10 +233,14 @@ def update_all(red_flag_check: bool = True) -> dict:
 
 
 # ---------------------------------------------------------------- manual actions
+class CallNotFound(ValueError):
+    """Unknown call id (a ValueError so existing callers such as chat keep working)."""
+
+
 def manual(call_id: int, action: str, price: float, qty: int | None = None, d: str | None = None) -> dict:
     call = store.q1("SELECT * FROM calls WHERE id=?", (call_id,))
     if not call:
-        raise ValueError("call not found")
+        raise CallNotFound("call not found")
     d = d or store.now_ist().date().isoformat()
     if action in ("buy", "average", "sell"):
         if price is None or not price > 0:

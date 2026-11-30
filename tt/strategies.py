@@ -45,6 +45,8 @@ def apply_filters(sig: pd.DataFrame, p: Panel, filters: list[str]) -> pd.DataFra
         sig = sig & (i["deliv_ratio"] >= 1.2)
     if "sector" in filters:
         sig = sig & (i["sector_rank"] >= 0.66)
+    if "rs" in filters:
+        sig = sig & (i["rs63"] > 0) & (i["rs126"] > 0)
     return sig
 
 
@@ -90,6 +92,9 @@ CATALOG: list[Strategy] = [
              ["Liquidity and trend filters pass", "50-DMA > 200-DMA", "RSI(2) < 10", "Close within 1 ATR of 20-DMA"]),
     Strategy("S3S", "Pullback + strong sector", "S3 plus industry in the top third.",
              ["All S3 rules", "Industry in top third by 3-month return"], filters=["sector"]),
+    Strategy("S3R", "Pullback + beats Nifty", "S3 plus the stock outperformed the Nifty 500 over both 3 and 6 months.",
+             ["All S3 rules", "3-month return > Nifty 500's 3-month return", "6-month return > Nifty 500's 6-month return"],
+             filters=["rs"]),
 ]
 
 BY_KEY = {s.key: s for s in CATALOG}

@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 import traceback
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from uuid import uuid4
 
@@ -19,7 +20,15 @@ from .config import (DAILY_SCAN_HOUR_IST, DAILY_SCAN_MINUTE_IST, DEFAULT_CAPITAL
 from .strategies import BY_KEY, CATALOG
 
 log = logging.getLogger("tt.app")
-app = FastAPI(title="Trade Tracker", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@asynccontextmanager
+async def lifespan(app_: FastAPI):
+    _start()
+    yield
+
+
+app = FastAPI(title="Trade Tracker", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 
 def _friendly_error(exc: Exception, rid: str, chat: bool = False) -> str:
@@ -171,7 +180,6 @@ def scheduler():
         time.sleep(300)
 
 
-@app.on_event("startup")
 def _start():
     import os
     if os.environ.get("TT_NO_SCHEDULER"):
@@ -304,6 +312,8 @@ def call_action(cid: int, a: ActionIn):
         if a.action in ("buy", "sell", "average") and not (a.price and a.price > 0):
             raise ValueError("a positive price is required")
         return tracker.manual(cid, a.action, a.price or 0.0, a.qty, a.date)
+    except tracker.CallNotFound as e:
+        raise HTTPException(404, str(e))
     except ValueError as e:
         raise HTTPException(400, str(e))
 

@@ -488,3 +488,80 @@ def test_verdict_avoid_has_no_duration_and_large_amounts_in_crore():
     assert verdict._crore(12_500_000) == "Rs 1.25 Cr"
     assert verdict._crore(950) == "Rs 950.00"
     assert verdict._crore(None) == "data missing"
+
+
+# ---------------------------------------------------------------- relative strength, quality gate, caps
+def test_relative_strength_vs_index():
+    p = _synthetic_panel()
+    compute_indicators(p)
+    ix = p.index["Nifty 500"]
+    sym = "S0"
+    k = 300
+    want = (p.close[sym].iloc[k] / p.close[sym].iloc[k - 126] - 1) - (ix.iloc[k] / ix.iloc[k - 126] - 1)
+    assert p.ind["rs126"][sym].iloc[k] == pytest.approx(want)
+    assert p.ind["rs63"][sym].iloc[:63].isna().all()
+
+
+def test_rs_filter_is_subset_of_s3():
+    from tt.strategies import BY_KEY, signals
+    p = _synthetic_panel()
+    compute_indicators(p)
+    s3, _ = signals(BY_KEY["S3"], p)
+    s3r, _ = signals(BY_KEY["S3R"], p)
+    assert not (s3r & ~s3).any().any()
+    beats = (p.ind["rs63"] > 0) & (p.ind["rs126"] > 0)
+    assert not (s3r & ~beats).any().any()
+
+
+def test_rs_filter_passes_nothing_without_index_history():
+    from tt.strategies import BY_KEY, signals
+    p = _synthetic_panel()
+    p.index = pd.DataFrame()
+    compute_indicators(p)
+    sig, _ = signals(BY_KEY["S3R"], p)
+    assert not sig.any().any()
+
+
+def test_quality_gate():
+    def res(pat, yoy=None):
+        r = {"quarter_end": "2026-09-30", "current": {"pat": pat}}
+        if yoy is not None:
+            r["pat_yoy"] = yoy
+        return r
+    block, warn = news.quality_gate(res(-5.0))
+    assert block and "Loss-making" in block[0]
+    block, warn = news.quality_gate(res(10.0, -0.40))
+    assert block and "Profit down" in block[0]
+    block, warn = news.quality_gate(res(10.0, -0.10))
+    assert not block and warn
+    assert news.quality_gate(res(10.0, 0.20)) == ([], [])
+    block, warn = news.quality_gate({"error": "results API failed"})
+    assert not block and "not checked" in warn[0]
+
+
+def test_backtest_respects_monthly_entry_cap(monkeypatch):
+    from tt import backtest
+    from tt.strategies import BY_KEY
+    monkeypatch.setattr(backtest, "MAX_NEW_ENTRIES_PER_MONTH", 1)
+    p = _synthetic_panel(n_sym=40)
+    compute_indicators(p)
+    res = backtest.run(BY_KEY["S3"], p)
+    months = pd.Series([t["entry_date"][:7] for t in res["trades"]])
+    assert months.empty or months.value_counts().max() <= 1
+
+
+def test_portfolio_caps(dashboard_seed, monkeypatch):
+    from tt import signals
+    industry = pd.Series({"CPA": "Banks", "CPB": "Banks", "CPC": "IT", "CPD": "IT"})
+    d = "2030-05-20"
+    dashboard_seed.add_call("CPA", "open", signal_date="2030-05-02", entry_date="2030-05-05")
+    dashboard_seed.add_call("CPB", "planned", signal_date="2030-05-19")
+    dashboard_seed.add_call("CPC", "closed", signal_date="2030-05-06", entry_date="2030-05-07")
+    dashboard_seed.add_call("CPD", "planned", signal_date=d)          # today's own plan: not counted
+    caps = signals.portfolio_caps(d, industry)
+    assert caps["open_or_planned"] == 2 and caps["sector_counts"] == {"Banks": 2}
+    assert caps["entries_this_month"] == 3 and caps["full_reason"] is None
+    monkeypatch.setattr(signals, "MAX_NEW_ENTRIES_PER_MONTH", 3)
+    assert "entries already this month" in signals.portfolio_caps(d, industry)["full_reason"]
+    monkeypatch.setattr(signals, "MAX_OPEN_POSITIONS", 2)
+    assert "already open or planned" in signals.portfolio_caps(d, industry)["full_reason"]

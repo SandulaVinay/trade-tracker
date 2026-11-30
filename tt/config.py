@@ -38,7 +38,6 @@ HISTORY_START = "2020-01-01"
 # Cloud hosts with small, wiped-on-restart disks keep only recent history (enough for the daily scan,
 # which needs ~560 calendar days). Full backtests need the full history and run locally.
 HISTORY_DAYS = int(os.environ.get("TT_HISTORY_DAYS", "0") or 0)   # 0 = full history from HISTORY_START
-CLOUD = bool(os.environ.get("RENDER") or os.environ.get("TT_CLOUD"))
 SEED_DIR = ROOT / "seed"
 
 # Bhavcopy is normally published ~18:00 IST. Daily scan runs after this time.
