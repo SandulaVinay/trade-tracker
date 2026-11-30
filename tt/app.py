@@ -270,6 +270,39 @@ def today():
     return sc
 
 
+def _next_session(d: str | None) -> str | None:
+    """First trading day after an NSE data date (the day a new pick can be bought)."""
+    if not d:
+        return None
+    hs = signals.holidays()
+    x = date.fromisoformat(d) + timedelta(days=1)
+    while not signals.is_trading_day(x, hs):
+        x += timedelta(days=1)
+    return x.isoformat()
+
+
+@app.get("/api/home")
+def home():
+    """Everything the Today screen needs in one call: the scan in brief, positions with next steps, record."""
+    sc = signals.latest_scan() or {}
+    reg = dict(sc.get("regime") or {})
+    reg.pop("history", None)
+    data_date = reg.get("date") or (sc.get("freshness") or {}).get("expected")
+    key, m = signals.active_strategy()
+    full = (m or {}).get("full", {})
+    return {
+        "status": sc.get("status"), "message": sc.get("message"), "run_at": sc.get("run_at"),
+        "data_date": data_date, "next_session": _next_session(data_date) if sc.get("status") == "pick" else None,
+        "regime": reg, "pick": sc.get("pick") if sc.get("status") == "pick" else None,
+        "checked": sc.get("checked", []), "setups": (sc.get("setups") or [])[:6],
+        "portfolio_caps": sc.get("portfolio_caps"), "capital": store.kv_get("capital") or DEFAULT_CAPITAL,
+        "positions": tracker.positions(), "summary": tracker.summary(),
+        "strategy": {"key": key, "name": BY_KEY[key].name if key in BY_KEY else key,
+                     "win_rate": full.get("win_rate"), "expectancy": full.get("expectancy"),
+                     "cagr": full.get("cagr_after_cost_tax"), "bench_cagr": full.get("bench_cagr")},
+    }
+
+
 @app.get("/api/scans")
 def scans(limit: int = 30):
     return store.q("SELECT id,data_date,run_at,status,json_extract(result,'$.message') message FROM scans ORDER BY id DESC LIMIT ?", (limit,))
@@ -379,7 +412,12 @@ def analyse(q: str):
     sym = analysis.resolve_symbol(q)
     if not sym:
         raise HTTPException(404, "symbol not found")
-    return analysis.analyse(sym)
+    a = analysis.analyse(sym)
+    if not a.get("error"):
+        from . import verdict
+        v = verdict.verdict(a)
+        a["verdict"] = {"verdict": v.get("verdict"), "reasons": v.get("reasons"), "duration": v.get("expected_duration")}
+    return a
 
 
 @app.get("/api/search")

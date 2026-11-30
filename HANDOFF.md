@@ -8,7 +8,7 @@ Last updated **30 Nov 2026**. Read this first when picking the project up. For u
 |---|---|
 | Code | Branch `rebuild/quant-trade-tracker`, pushed. Commits `a9b24ef` (rebuild) and `be59c76` (login and Render support), plus this docs commit |
 | Pull request | https://github.com/SandulaVinay/trade-tracker/pull/1 into `main`: **open, mergeable, not merged**. `main` still has the old Node "Trade Pulse" app |
-| Tests | `python -m pytest -q` gives **52 passed** (all offline) |
+| Tests | `python -m pytest -q` gives **55 passed** (all offline) |
 | Live site | https://trade-tracker-nse.onrender.com: Render **free** Web Service `trade-tracker-nse` (id `srv-dc28hlt6e07s73b32rlg`, Ohio), deployed from the branch above. Login: any username plus `TT_PASSWORD` from the service's Environment tab |
 | Other Render service | `ttd-1` (Docker) already existed in the account; untouched |
 | Local copy | Full history Jan 2020 – 30 Nov 2026 in `data/tracker.db` (~570 MB, git-ignored). **The local app is not running now.** Start it with `python -m tt.app` |
@@ -62,6 +62,7 @@ Closed the open items from the "strategy rules" review and the earlier gaps list
 - **Tracker:** a call that closes or expires records the session it ended on in `last_date` / `last_price`. An unknown call id returns 404.
 - **FastAPI** start-up moved to a lifespan handler (no deprecation warning). Unused `CLOUD` removed.
 - Backtests re-run on data to 26 Nov and `seed/backtests.json` re-exported.
+- **Dashboard redesign** (`web/`): five screens (Today, My trades, Stocks, Results, Ask), with Data & sources linked from the header. Today is built around a trade ticket and a "What to do" list from the new `/api/home` endpoint, which uses `tracker.positions()` / `tracker.next_steps()`. "I bought it" switches a call to real money and logs the fill. Phones get a bottom bar, and dark mode follows the system.
 
 ## Known gaps and open items
 
@@ -81,7 +82,7 @@ python -m tt.data_sync                # catch up NSE history manually
 ```
 
 ```powershell
-python -m pytest -q                   # 52 tests, offline
+python -m pytest -q                   # 55 tests, offline
 ```
 
 **Refreshing the live site's backtest results:**

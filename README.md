@@ -77,16 +77,18 @@ The live copy is a regular **free Web Service**. Render's *Blueprint* flow asks 
 - Full backtests need full history, so the server refuses to run them. Run them locally, then re-export the seed (see `HANDOFF.md`).
 - For persistence, use a paid instance with a disk and point `TT_DATA_DIR` at it.
 
-## Tabs
+## Screens
 
-| Tab | What it does |
+On a phone the five sections sit in a bottom bar; on a computer they are tabs under the header.
+
+| Screen | What it does |
 |---|---|
-| Today | Regime, breadth chart, the pick (or why there is none), candidates checked and why any were rejected, PDF button |
-| Calls | Paper track record (win rate, expectancy, P&L after charges), open/planned calls, old calls and a per-call timeline. You can log a manual buy/sell, one averaging tranche, or mark a call as a live trade |
-| Watchlist | Your list; **upcoming** stocks (within 3% of a 52-week-high breakout); **stocks to average** (open positions below entry, with the cause of the fall and the verdict); today's signals by strategy |
-| Strategy Lab | All rule sets backtested for the full period, 2021–23 and 2024–now. Includes ±20% robustness, idle-cash scenario, equity curve, yearly returns, exit reasons, and an honest comparison with Nifty 500 buy-and-hold |
-| Chat | `analyse TCS`, `pdf today`, `pdf TCS`, `average`, `upcoming`, `regime`, `holdings`, `watch X`, `bought 12 at 1450`, `help` |
-| Data & Sources | Sync log, the files rejected by the two-date check, and source tiers |
+| Today | Market health in one line, a **What to do** list, and the **trade ticket** for a new pick. The ticket shows the buy price, stop-loss, both targets, share count, the most you can lose, four steps for placing the order, and the checks the stock passed. It has **Copy order details**, **I bought it** and **Skip this trade** buttons. Below it, each open trade shows a price ladder (stop → buy → targets, with today's price), P&L and its next step |
+| My trades | Every pick and what happened to it, with win/loss counts, P&L and a date filter. Tap a trade for its history and to log a sale, an add, or that you hold it with real money |
+| Stocks | Check any NSE stock against the rules (buy / wait / avoid, with levels), your watchlist, stocks close to a buy signal, and stocks near a 52-week high |
+| Results | Paper record against the 30-trade goal, what the backtest says to expect, yearly return against the Nifty 500, and (folded away) the strategy comparison, **Run backtests** and every backtest trade |
+| Ask | Chat: `analyse TCS`, `pdf today`, `holdings`, `bought 12 at 1450`, `/` for commands |
+| Data & sources | Linked from the NSE date in the header and the footer: sync log, rejected files and source tiers |
 
 ## Trust rules
 
@@ -208,4 +210,4 @@ HANDOFF.md  project status, decisions, open items and next steps
 python -m pytest -q
 ```
 
-52 tests: core calculations (charges, tax, trade-plan levels, expiry, confidence, corporate actions, price cross-check, password gate, synthetic backtest, relative strength, quality check, portfolio caps) and offline end-to-end API and tracker flows. The tests never touch the network or the real database.
+55 tests: core calculations (charges, tax, trade-plan levels, expiry, confidence, corporate actions, price cross-check, password gate, synthetic backtest, relative strength, quality check, portfolio caps) and offline end-to-end API and tracker flows. The tests never touch the network or the real database.

@@ -391,3 +391,101 @@ def to_average() -> list[dict]:
                          "average_ok": n.get("average_ok"), "higher_low": n.get("higher_low"),
                          "above_20dma": n.get("above_20dma"), "date": n.get("date"), "averaged": c["averaged"]})
     return rows
+
+
+# ---------------------------------------------------------------- home screen
+def _sessions_held(symbol: str, entry_date: str | None, last_date: str | None) -> int | None:
+    if not entry_date or not last_date or last_date < entry_date:
+        return None
+    r = store.q1("SELECT COUNT(DISTINCT date) n FROM prices WHERE symbol=? AND date>=? AND date<=?",
+                 (symbol, entry_date, last_date))
+    return int(r["n"]) if r else None
+
+
+def next_steps(call: dict, plan: dict, events: list[dict], held: int | None) -> list[dict]:
+    """Plain-language to-do items for one call. level: 'act' (do something), 'wait' or 'info'."""
+    from .config import REVIEW_DAYS
+    rs = lambda v: f"₹{v:,.2f}" if v is not None else "-"  # noqa: E731
+    status, live = call["status"], call["mode"] == "live"
+    last = call.get("last_date")
+    today_ev = [e for e in events if e["date"] == last]
+    out: list[dict] = []
+    if status == "planned":
+        zone = plan.get("buy_zone") or [None, None]
+        qty = (plan.get("position") or {}).get("qty")
+        if live:
+            out.append({"level": "act", "title": f"Buy {qty} shares at {rs(zone[1])} or lower",
+                        "detail": f"Use a limit order. Skip it if the price opens above {rs(plan.get('no_chase_above'))}. "
+                                  "Log the price with “I bought it” once filled."})
+        else:
+            out.append({"level": "wait", "title": "Waiting to buy",
+                        "detail": f"Paper trade: it fills automatically if a session opens at or below "
+                                  f"{rs(plan.get('no_chase_above'))}, or dips to {rs(zone[1])}. The plan expires after "
+                                  f"{PLAN_VALID_SESSIONS} sessions without a fill."})
+        return out
+    if status != "open":
+        return out
+    for e in today_ev:
+        k, msg = e["kind"], e["message"]
+        if k == "redflag" or (k == "cause" and "do not average" in msg):
+            out.append({"level": "act", "title": "Exit this position", "detail": msg})
+        elif k == "alert" and "stop" in msg.lower():
+            out.append({"level": "act", "title": "Stop-loss touched: sell", "detail": msg})
+        elif k == "alert":
+            out.append({"level": "act", "title": "Target reached: book profit", "detail": msg})
+        elif k in ("trail", "regime"):
+            out.append({"level": "act", "title": f"Raise your stop-loss to {rs(call['stop'])}",
+                        "detail": msg + ". Modify your stop-loss order (or GTT) at the broker."})
+        elif k == "target":
+            out.append({"level": "info", "title": "Target hit: profit booked", "detail": msg + (
+                ". Stop moved to the buy price, so this trade can no longer lose money." if "Target 1" in msg else ".")})
+        elif k == "cause" and "MET" in msg:
+            out.append({"level": "info", "title": "Averaging allowed (one time)", "detail": msg})
+    if held is not None and not call["t1_done"]:
+        if held >= TIME_EXIT_DAYS - 5:
+            out.append({"level": "act" if held >= TIME_EXIT_DAYS else "info",
+                        "title": f"Day {held} of {TIME_EXIT_DAYS}: time exit is near",
+                        "detail": f"If Target 1 is not reached by day {TIME_EXIT_DAYS}, sell at the close."})
+        elif held == REVIEW_DAYS:
+            out.append({"level": "info", "title": f"Day {REVIEW_DAYS} review",
+                        "detail": "Halfway check: the plan stays the same unless a rule above says otherwise."})
+    if not any(s["level"] == "act" for s in out):
+        out.append({"level": "wait", "title": "Hold",
+                    "detail": f"Keep your stop-loss at {rs(call['stop'])}. Nothing to do today."})
+    return out
+
+
+def positions(recent_days: int = 7) -> list[dict]:
+    """Open and planned calls (plus calls closed in the last few days) with levels, P&L and next steps."""
+    rows = store.q("SELECT * FROM calls WHERE status IN ('open','planned') OR "
+                   "(status IN ('closed','expired') AND last_date >= date((SELECT MAX(date) FROM prices), ?)) "
+                   "ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'planned' THEN 1 ELSE 2 END, id DESC",
+                   (f"-{recent_days} days",))
+    out = []
+    for c in rows:
+        plan = json.loads(c["plan"] or "{}")
+        events = store.q("SELECT date, kind, message, price, qty FROM call_events WHERE call_id=? ORDER BY id", (c["id"],))
+        held = _sessions_held(c["symbol"], c["entry_date"], c["last_date"]) if c["status"] == "open" else None
+        pnl = ret = None
+        if c["entry_price"] and c["qty"]:
+            cost = c["entry_price"] * c["qty"]
+            if c["status"] == "closed":
+                pnl = (c["realized"] or 0) - cost - (c["charges"] or 0)
+            elif c["last_price"]:
+                pnl = (c["realized"] or 0) + c["last_price"] * (c["qty_open"] or 0) - cost - (c["charges"] or 0)
+            ret = pnl / cost if pnl is not None else None
+        pos = plan.get("position") or {}
+        out.append({
+            "id": c["id"], "symbol": c["symbol"], "name": c["name"], "status": c["status"], "mode": c["mode"],
+            "strategy": c["strategy"], "industry": plan.get("industry"), "signal_date": c["signal_date"],
+            "entry_date": c["entry_date"], "entry_price": c["entry_price"], "qty": c["qty"] or pos.get("qty"),
+            "qty_open": c["qty_open"], "stop": c["stop"], "last_price": c["last_price"], "last_date": c["last_date"],
+            "exit_date": c["exit_date"], "exit_price": c["exit_price"], "exit_reason": c["exit_reason"],
+            "t1_done": bool(c["t1_done"]), "averaged": bool(c["averaged"]), "pnl": pnl, "ret": ret,
+            "sessions_held": held, "time_exit_day": TIME_EXIT_DAYS,
+            "buy_zone": plan.get("buy_zone"), "no_chase_above": plan.get("no_chase_above"),
+            "plan_stop": plan.get("stop"), "target1": plan.get("target1"), "target2": plan.get("target2"),
+            "t2_done": bool(plan.get("_t2_done")), "max_loss": pos.get("max_loss"), "value": pos.get("value"),
+            "steps": next_steps(c, plan, events, held),
+        })
+    return out

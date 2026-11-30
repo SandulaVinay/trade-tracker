@@ -565,3 +565,51 @@ def test_portfolio_caps(dashboard_seed, monkeypatch):
     assert "entries already this month" in signals.portfolio_caps(d, industry)["full_reason"]
     monkeypatch.setattr(signals, "MAX_OPEN_POSITIONS", 2)
     assert "already open or planned" in signals.portfolio_caps(d, industry)["full_reason"]
+
+
+# ---------------------------------------------------------------- home screen
+def _call_row(**kw):
+    row = {"id": 1, "status": "open", "mode": "paper", "stop": 95.0, "last_date": "2030-01-10", "t1_done": 0}
+    row.update(kw)
+    return row
+
+
+def test_next_steps_hold_and_trail():
+    from tt import tracker
+    plan = {"buy_zone": [99, 100], "no_chase_above": 102, "position": {"qty": 10}}
+    steps = tracker.next_steps(_call_row(), plan, [], held=3)
+    assert [s["level"] for s in steps] == ["wait"] and steps[0]["title"] == "Hold"
+    ev = [{"date": "2030-01-10", "kind": "trail", "message": "Trailing stop raised to Rs 97.00"}]
+    steps = tracker.next_steps(_call_row(stop=97.0), plan, ev, held=12)
+    assert steps[0]["level"] == "act" and "97.00" in steps[0]["title"]
+    old = [{"date": "2030-01-02", "kind": "trail", "message": "old"}]  # yesterday's event is not a to-do today
+    assert tracker.next_steps(_call_row(), plan, old, held=12)[0]["title"] == "Hold"
+
+
+def test_next_steps_planned_time_exit_and_red_flag():
+    from tt import tracker
+    plan = {"buy_zone": [99, 100], "no_chase_above": 102, "position": {"qty": 10}}
+    s = tracker.next_steps(_call_row(status="planned"), plan, [], held=None)
+    assert s[0]["level"] == "wait" and "102.00" in s[0]["detail"]
+    s = tracker.next_steps(_call_row(status="planned", mode="live"), plan, [], held=None)
+    assert s[0]["level"] == "act" and "Buy 10 shares" in s[0]["title"]
+    s = tracker.next_steps(_call_row(), plan, [], held=45)
+    assert s[0]["level"] == "act" and "time exit" in s[0]["title"]
+    ev = [{"date": "2030-01-10", "kind": "redflag", "message": "RED FLAG"}]
+    assert tracker.next_steps(_call_row(), plan, ev, held=5)[0]["title"] == "Exit this position"
+
+
+def test_home_endpoint_shape(dashboard_seed):
+    import json as _json
+    plan = {"buy_zone": [99, 100], "no_chase_above": 102, "stop": 95, "target1": 107.5, "target2": 115,
+            "position": {"qty": 10, "max_loss": 50}, "industry": "IT"}
+    dashboard_seed.add_call("HOMEA", "open", signal_date="2030-01-02", entry_date="2030-01-03", entry_price=100.0,
+                            qty=10, qty_open=10, last_price=104.0, last_date="2030-01-03", stop=95.0,
+                            realized=0.0, charges=10.0, plan=_json.dumps(plan))
+    r = _api_client().get("/api/home")
+    assert r.status_code == 200
+    d = r.json()
+    for k in ("status", "regime", "positions", "summary", "strategy", "setups"):
+        assert k in d
+    p = next(x for x in d["positions"] if x["symbol"] == "HOMEA")
+    assert p["pnl"] == pytest.approx(104.0 * 10 - 1000 - 10) and p["target1"] == 107.5 and p["steps"]
