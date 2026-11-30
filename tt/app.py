@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import analysis, chat, data_sync, llm, pdf, signals, store, tracker
+from . import analysis, chat, data_sync, llm, pdf, signals, store, tracker, tradeplan
 from .config import (DAILY_SCAN_HOUR_IST, DAILY_SCAN_MINUTE_IST, DEFAULT_CAPITAL, REPORTS_DIR, WEB_DIR)
 from .strategies import BY_KEY, CATALOG
 
@@ -335,7 +335,9 @@ def call(cid: int):
     if not r:
         raise HTTPException(404)
     r["plan"] = json.loads(r["plan"])
+    tradeplan.fix_exit_text(r["plan"])
     r["events"] = store.q("SELECT * FROM call_events WHERE call_id=? ORDER BY id", (cid,))
+    r["average_ok"] = tracker.averaging_allowed(r)[0]
     return r
 
 
@@ -502,7 +504,9 @@ def pdf_call(cid: int):
     if not r:
         raise HTTPException(404)
     sc = store.q1("SELECT result FROM scans WHERE data_date=? AND status='pick' ORDER BY id DESC LIMIT 1", (r["signal_date"],))
-    return {"pdf": pdf.plan_pdf(json.loads(r["plan"]), json.loads(sc["result"]) if sc else None)}
+    saved = json.loads(r["plan"])
+    tradeplan.fix_exit_text(saved)
+    return {"pdf": pdf.plan_pdf(saved, json.loads(sc["result"]) if sc else None)}
 
 
 @app.get("/api/pdf/{fname}")

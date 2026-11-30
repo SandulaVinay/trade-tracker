@@ -5,6 +5,7 @@ Nothing here touches the network or the real data/ folder:
   - every NSE client method, news fetcher, holiday/F&O/market-fact lookup and the LLM are stubbed;
   - a socket guard refuses any non-loopback connection as a last line of defence.
 """
+import json
 import math
 import os
 import socket
@@ -164,6 +165,11 @@ def make_plan(sym: str, atr: float, capital: float = 500_000) -> dict:
 
 def _call(cid: int) -> dict:
     return store.q1("SELECT * FROM calls WHERE id=?", (cid,))
+
+
+def _set_notes(cid: int, flag: dict):
+    with store.tx() as cx:
+        cx.execute("UPDATE calls SET notes=? WHERE id=?", (json.dumps(flag), cid))
 
 
 def _event_kinds(cid: int) -> list[str]:
@@ -492,8 +498,20 @@ def test_manual_actions(api):
     assert act(action="buy", price=px).status_code == 400              # already bought
     assert act(action="cancel").status_code == 400                      # cannot cancel an open position
 
-    # average once (capped at 10% of capital), never twice
+    # averaging is refused until the latest daily check says the conditions are met
     p2 = round(px * 0.97, 2)
+    assert api.get(f"/api/calls/{cid}").json()["average_ok"] is False
+    r = act(action="average", price=p2, qty=100, date=sat.isoformat())
+    assert r.status_code == 400 and "conditions are not met" in r.json()["detail"]
+    _set_notes(cid, {"date": sat.isoformat(), "cause": "stock-specific (stock -6%)", "average_ok": False})
+    r = act(action="average", price=p2, qty=100, date=sat.isoformat())
+    assert r.status_code == 400 and "stock-specific" in r.json()["detail"]
+    _set_notes(cid, {"date": "2000-01-03", "cause": "market-wide", "average_ok": True})      # stale check
+    assert act(action="average", price=p2, qty=100, date=sat.isoformat()).status_code == 400
+    _set_notes(cid, {"date": sat.isoformat(), "cause": "market-wide", "average_ok": True})
+    assert api.get(f"/api/calls/{cid}").json()["average_ok"] is True
+
+    # average once (capped at 10% of capital), never twice
     want = min(100, qty0)
     cap = config.MAX_POSITION_PCT * plan["position"]["capital"]
     if (qty0 + want) * p2 > cap:
@@ -537,6 +555,55 @@ def test_manual_actions(api):
     pid = tracker.create_call(make_plan("CCC", atr=10.0), _last_session())
     assert api.post(f"/api/calls/{pid}/action", json={"action": "cancel"}).json()["status"] == "cancelled"
     assert api.post(f"/api/calls/{pid}/action", json={"action": "buy", "price": px}).status_code == 400
+
+
+def _steps(cid: int) -> list[str]:
+    return [s["title"] for s in {p["id"]: p for p in tracker.positions()}[cid]["steps"]]
+
+
+def _alerts(cid: int, prefix: str) -> int:
+    return sum(e["message"].startswith(prefix) for e in
+               store.q("SELECT message FROM call_events WHERE call_id=? AND kind='alert'", (cid,)))
+
+
+def test_live_trade_books_targets_and_trails(api):
+    plan = make_plan("AAA", atr=2.0)
+    cid = tracker.create_call(plan, _last_session())
+    act = lambda **kw: api.post(f"/api/calls/{cid}/action", json=kw)  # noqa: E731
+    entry, t1, t2, qty = plan["signal_close"], plan["target1"], plan["target2"], plan["position"]["qty"]
+    part = max(1, int(round(qty * config.T1_BOOK_FRACTION)))
+    assert act(action="live").status_code == 200
+    assert act(action="buy", price=entry, date=_last_session()).status_code == 200
+
+    # Target 1 touched twice: one alert, nothing sold for you, a to-do to book it
+    for _ in range(2):
+        d = add_session({"AAA": (entry + 0.5, t1 + 0.5, entry, t1 - 1)})
+        tracker.update_all(red_flag_check=False)
+    c = _call(cid)
+    assert (c["qty_open"], c["t1_done"]) == (qty, 0) and _alerts(cid, "Target 1") == 1
+    assert "Target reached: book profit" in _steps(cid)
+
+    # logging the sale at Target 1 books it: stop to the buy price, to-do to move the broker stop
+    c = act(action="sell", price=t1, qty=part, date=d).json()
+    assert (c["t1_done"], c["qty_open"], c["stop"]) == (1, qty - part, entry)
+    assert _event_kinds(cid)[-1] == "target"
+    steps = _steps(cid)
+    assert any(s.startswith("Raise your stop-loss to") for s in steps) and "Target reached: book profit" not in steps
+
+    # a run past Target 2: the trailing stop rises above the buy price, one Target 2 alert
+    for k in range(2):
+        hi = t2 + 4 + k
+        add_session({"AAA": (t2, hi, t2 - 1, hi - 0.5)})
+        tracker.update_all(red_flag_check=False)
+    c = _call(cid)
+    assert c["status"] == "open" and c["stop"] > entry and "trail" in _event_kinds(cid)
+    assert _alerts(cid, "Target 2") == 1 and _alerts(cid, "Target 1") == 1
+
+    # logging the Target 2 sale books it; selling the rest closes the trade
+    c = act(action="sell", price=t2, qty=part, date=_last_session()).json()
+    assert json.loads(c["plan"])["_t2_done"] is True and c["qty_open"] == qty - 2 * part
+    assert "Target reached: book profit" not in _steps(cid)
+    assert act(action="sell", price=t2 + 3, date=_last_session()).json()["status"] == "closed"
 
 
 def test_cause_analysis_red_flag_and_average_chat(api, monkeypatch):

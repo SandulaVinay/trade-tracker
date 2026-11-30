@@ -613,3 +613,15 @@ def test_home_endpoint_shape(dashboard_seed):
         assert k in d
     p = next(x for x in d["positions"] if x["symbol"] == "HOMEA")
     assert p["pnl"] == pytest.approx(104.0 * 10 - 1000 - 10) and p["target1"] == 107.5 and p["steps"]
+
+
+def test_plan_exit_text_matches_the_rules():
+    from tt import tradeplan
+    plan = tradeplan.build("X", "X Ltd", {"close": 100.0, "atr": 2.0, "sma20": 98.0, "sma50": 95.0, "sma200": 90.0,
+                                          "lo20": 96.0}, {}, 500_000, 1.0, "S3", "Pullback")
+    assert not any("50-DMA" in x for x in plan["if_up"]) and plan["if_up"][-2:] == tradeplan.EXIT_LINES
+    old = {"if_up": ["Sell 33% at Target 1", "Sell another 33% at Target 2",
+                     "Trail the rest: exit on a close below (highest close since entry - 3.0x ATR).",
+                     "Exit fully on: trailing-stop close, a verified red-flag NSE filing, or close below the 50-DMA."]}
+    assert tradeplan.fix_exit_text(old) and old["if_up"][:2] == ["Sell 33% at Target 1", "Sell another 33% at Target 2"]
+    assert old["if_up"][2:] == tradeplan.EXIT_LINES and not tradeplan.fix_exit_text(old)
