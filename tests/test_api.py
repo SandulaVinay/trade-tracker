@@ -397,6 +397,7 @@ def test_tracker_fill_target1_breakeven_then_stop(api):
     realized = booked * t1 + rest * entry
     charges = costs.buy_charges(entry * qty) + costs.sell_charges(booked * t1) + costs.sell_charges(rest * entry)
     assert (c["status"], c["qty_open"], c["exit_date"], c["exit_reason"]) == ("closed", 0, d3, "Trailing stop")
+    assert c["last_date"] == d3 and c["last_price"] == pytest.approx(entry + 0.2)  # the closing session, not the bar before
     assert c["exit_price"] == round(realized / qty, 2)
     assert c["realized"] == pytest.approx(realized) and c["charges"] == pytest.approx(charges)
     assert _event_kinds(cid) == ["plan", "fill", "target", "exit"]
@@ -528,7 +529,7 @@ def test_manual_actions(api):
     assert c["realized"] == pytest.approx(50 * (px + 5) + (total - 50) * (px + 6))
     assert act(action="sell", price=px).status_code == 400              # already closed
     assert act(action="bogus", price=1).status_code == 400
-    assert api.post("/api/calls/999999/action", json={"action": "sell", "price": 1}).status_code == 400
+    assert api.post("/api/calls/999999/action", json={"action": "sell", "price": 1}).status_code == 404
     assert api.get("/api/calls/999999").status_code == 404
     assert _event_kinds(cid) == ["plan", "fill", "average", "exit", "exit"]
 

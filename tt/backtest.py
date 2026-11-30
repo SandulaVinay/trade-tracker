@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 from . import costs, store
-from .config import (CHASE_ATR, MAX_OPEN_POSITIONS, MAX_POSITION_PCT, MAX_SECTOR_POSITIONS,
+from .config import (CHASE_ATR, MAX_NEW_ENTRIES_PER_MONTH, MAX_OPEN_POSITIONS, MAX_POSITION_PCT, MAX_SECTOR_POSITIONS,
                      REGIME_PARTIAL_SIZE, RISK_PER_TRADE, SLIPPAGE, STCG_RATE, STOP_ATR, TARGET1_R,
                      TARGET2_R, TIME_EXIT_DAYS, TRAIL_ATR, T1_BOOK_FRACTION)
 from .market import Panel, regime_series
@@ -65,6 +65,7 @@ def run(s: Strategy, p: Panel, start: str | None = None, end: str | None = None,
     carry_loss = 0.0
     tax_paid = 0.0
     pending: list[tuple[str, float, float]] = []  # (sym, signal close, atr) from yesterday
+    month_entries: dict[str, int] = {}  # "YYYY-MM" -> new positions opened that month
 
     def fy(i):
         d = dates[i]
@@ -103,9 +104,12 @@ def run(s: Strategy, p: Panel, start: str | None = None, end: str | None = None,
             for ps in pos.values():
                 sec = p.industry[ps.sym]
                 sector_count[sec] = sector_count.get(sec, 0) + 1
+            mkey = str(dates[i])[:7]
             for sym, ref, a in pending:
                 if len(pos) >= MAX_OPEN_POSITIONS or sym in pos:
                     continue
+                if month_entries.get(mkey, 0) >= MAX_NEW_ENTRIES_PER_MONTH:
+                    break
                 sec = p.industry[sym]
                 if sector_count.get(sec, 0) >= MAX_SECTOR_POSITIONS:
                     continue
@@ -135,6 +139,7 @@ def run(s: Strategy, p: Panel, start: str | None = None, end: str | None = None,
                 pos[sym] = Pos(sym, i, fill, qty, qty, stop, ref + TARGET1_R * r_ref, ref + TARGET2_R * r_ref,
                                risk, val, charges=ch, highest=C[i, j] if np.isfinite(C[i, j]) else fill)
                 sector_count[sec] = sector_count.get(sec, 0) + 1
+                month_entries[mkey] = month_entries.get(mkey, 0) + 1
         pending = []
 
         # ---------------- manage open positions with today's bar

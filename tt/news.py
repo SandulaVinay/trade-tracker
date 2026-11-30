@@ -264,6 +264,30 @@ def press_headlines(company: str, symbol: str, today: date) -> list[Fact]:
     return facts[:15]
 
 
+# ---------------------------------------------------------------- quality gate
+QUALITY_NOTE = "quality gate, live only: not backtested (no point-in-time fundamentals history)"
+
+
+def quality_gate(res: dict) -> tuple[list[str], list[str]]:
+    """Business-quality gate from the latest NSE results filing. Returns (block reasons, warnings).
+
+    Blocks a loss-making latest quarter or profit down more than 25% YoY. A smaller fall, or results that
+    could not be read, is a warning. Debt is not checked: quarterly NSE filings carry no balance sheet."""
+    block, warn = [], []
+    cur = res.get("current") or {}
+    pat, yoy = cur.get("pat"), res.get("pat_yoy")
+    if pat is None:
+        warn.append(f"Latest results could not be read, so profit was not checked ({QUALITY_NOTE})")
+        return block, warn
+    if pat < 0:
+        block.append(f"Loss-making latest quarter (quarter ended {res.get('quarter_end')}; {QUALITY_NOTE})")
+    elif yoy is not None and yoy < -0.25:
+        block.append(f"Profit down {yoy:.0%} YoY in the latest quarter ({QUALITY_NOTE})")
+    elif yoy is not None and yoy < 0:
+        warn.append(f"Profit down {yoy:.0%} YoY in the latest quarter")
+    return block, warn
+
+
 # ---------------------------------------------------------------- combined check
 def company_check(symbol: str, company: str, today: date, deep: bool = True) -> dict:
     """Run every check for one stock. Returns verdict with facts and reasons."""
@@ -311,10 +335,9 @@ def company_check(symbol: str, company: str, today: date, deep: bool = True) -> 
         if sh.get("promoter_pct") is not None and sh.get("promoter_prev") is not None \
                 and sh["promoter_pct"] < sh["promoter_prev"] - 2:
             warnings.append(f"Promoter holding fell {sh['promoter_prev']:.2f}% -> {sh['promoter_pct']:.2f}%")
-        if res.get("pat_yoy") is not None and res["pat_yoy"] < -0.25:
-            warnings.append(f"Latest quarter PAT down {res['pat_yoy']:.0%} YoY")
-        if res.get("current", {}).get("pat") is not None and res["current"]["pat"] < 0:
-            warnings.append("Latest quarter is loss-making")
+        q_block, q_warn = quality_gate(res)
+        reasons_block += q_block
+        warnings += q_warn
 
     return {"symbol": symbol, "blocked": bool(reasons_block), "block_reasons": reasons_block,
             "warnings": warnings, "positives": positives, "results": res, "shareholding": sh,

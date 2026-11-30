@@ -10,7 +10,8 @@ import pandas as pd
 
 from . import data_sync, news, store, tradeplan
 from .confidence import Fact, two_date_check
-from .config import DEFAULT_CAPITAL, REGIME_PARTIAL_SIZE
+from .config import (DEFAULT_CAPITAL, MAX_NEW_ENTRIES_PER_MONTH, MAX_OPEN_POSITIONS, MAX_SECTOR_POSITIONS,
+                     REGIME_PARTIAL_SIZE)
 from .market import compute_indicators, load_panel, regime_series
 from .nse import client
 from .strategies import BY_KEY, base_filter, signals
@@ -232,7 +233,22 @@ def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, c
     held = {r["symbol"] for r in store.q("SELECT symbol FROM calls WHERE status='open' OR (status='planned' AND signal_date < ?)", (d,))}
     cands = [x for _, x in all_sigs.get(key, []) if x not in held]
     today = date.fromisoformat(d)
+    caps = portfolio_caps(d, p.industry)
+    result["portfolio_caps"] = caps
     checked, pick = [], None
+    if caps["full_reason"]:
+        cands = []
+    else:
+        allowed = []
+        for sym in cands:
+            sec = p.industry.get(sym, "Unknown")
+            if caps["sector_counts"].get(sec, 0) >= MAX_SECTOR_POSITIONS:
+                checked.append({"symbol": sym, "name": p.names[sym], "blocked": True, "warnings": [],
+                                "block_reasons": [f"Already {caps['sector_counts'][sec]} positions in {sec} "
+                                                  f"(max {MAX_SECTOR_POSITIONS} per industry)"]})
+            else:
+                allowed.append(sym)
+        cands = allowed
     if size_mult > 0 and cands:
         xc = cross_check_source(today)
         for sym in cands[:deep_checks]:
@@ -286,6 +302,11 @@ def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, c
     if size_mult == 0:
         result.update(status="no_trade", message=f"No trade today: market regime is {state} "
                                                  f"(Nifty 500 vs 200-DMA and breadth {rr['breadth']:.0%}).")
+    elif caps["full_reason"]:
+        result.update(status="no_trade", message=f"No trade today: {caps['full_reason']}.")
+    elif not pick and not cands and checked:  # every signal was dropped by the per-industry cap
+        result.update(status="no_trade", message="No trade today: every signal is in an industry that already "
+                                                 f"has {MAX_SECTOR_POSITIONS} positions.")
     elif not pick:
         result.update(status="no_trade", message="No trade today: no stock passed every gate and company check."
                       if cands else f"No trade today: no {strat.name} signal on {d}.")
@@ -312,6 +333,29 @@ def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, c
             tracker.create_call(plan, d)
     _save(d, result)
     return result
+
+
+def portfolio_caps(d: str, industry: pd.Series) -> dict:
+    """Live versions of the backtest's portfolio limits. Counts open calls plus calls still planned from an
+    earlier day (a plan created by an earlier run of today's scan is the same pick and is not counted)."""
+    active = store.q("SELECT symbol, status, signal_date, entry_date FROM calls "
+                     "WHERE status='open' OR (status='planned' AND signal_date < ?)", (d,))
+    month = d[:7]
+    # entries this month: fills dated this month (any status) plus earlier plans still waiting to fill
+    filled = store.q1("SELECT COUNT(*) n FROM calls WHERE substr(entry_date,1,7)=? AND signal_date < ?", (month, d))["n"]
+    waiting = sum(1 for r in active if r["status"] == "planned" and r["signal_date"][:7] == month)
+    sector_counts: dict[str, int] = {}
+    for r in active:
+        sec = industry.get(r["symbol"], "Unknown")
+        sector_counts[sec] = sector_counts.get(sec, 0) + 1
+    reason = None
+    if len(active) >= MAX_OPEN_POSITIONS:
+        reason = f"{len(active)} positions already open or planned (max {MAX_OPEN_POSITIONS})"
+    elif filled + waiting >= MAX_NEW_ENTRIES_PER_MONTH:
+        reason = f"{filled + waiting} new entries already this month (max {MAX_NEW_ENTRIES_PER_MONTH})"
+    return {"open_or_planned": len(active), "max_open": MAX_OPEN_POSITIONS,
+            "entries_this_month": filled + waiting, "max_entries_per_month": MAX_NEW_ENTRIES_PER_MONTH,
+            "sector_counts": sector_counts, "max_per_sector": MAX_SECTOR_POSITIONS, "full_reason": reason}
 
 
 def _why(sym, row, strat, rr) -> list[str]:

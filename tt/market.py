@@ -167,6 +167,14 @@ def compute_indicators(p: Panel) -> dict:
     ind["mom_score"] = ((m12 + m6) / 2) / ind["vol252"].replace(0, np.nan)
     ind["ret63"] = c / c.shift(63) - 1
     ind["ret21"] = c / c.shift(21) - 1
+    # relative strength vs the Nifty 500: stock return minus index return over 3 and 6 months
+    # (NaN when index history is missing, so the "rs" filter then passes nothing rather than everything)
+    if REGIME_INDEX in getattr(p.index, "columns", []):
+        ix = p.index[REGIME_INDEX].reindex(p.dates).ffill()
+        for n, k in ((63, "rs63"), (126, "rs126")):
+            ind[k] = (c / c.shift(n) - 1).sub(ix / ix.shift(n) - 1, axis=0)
+    else:
+        ind["rs63"] = ind["rs126"] = pd.DataFrame(np.nan, index=c.index, columns=c.columns)
     # sector strength: mean 3-month return of the industry's members, ranked 0..1 across industries
     sec = ind["ret63"].T.groupby(p.industry).mean().T
     sec_rank = sec.rank(axis=1, pct=True)

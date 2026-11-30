@@ -4,7 +4,7 @@ A web app that runs every trading evening. It:
 
 1. **Downloads official NSE files**: the bhavcopy with delivery %, index closes, F&O, surveillance lists and company filings. It accepts a file only if the **date in its name equals the date inside it** and equals the expected trading day (the two-date check).
 2. **Checks the market regime.** Nifty 500 vs its 200-DMA, plus breadth: the share of Nifty 500 stocks above their own 200-DMA.
-3. **Applies the robust strategy chosen by the backtest** through these gates: liquidity, trend, 52-week high, no-chase, results blackout, ASM/GSM, F&O ban, red-flag filings, and a second-source price check.
+3. **Applies the robust strategy chosen by the backtest** through these gates: liquidity, trend, 52-week high, no-chase, results blackout, ASM/GSM, F&O ban, red-flag filings, a business-quality check (no loss-making quarter, profit not down more than 25% YoY), a second-source price check, and portfolio caps (8 open positions, 2 per industry, 8 new entries per month).
 4. **Suggests one stock** for the next session, or says **"No trade today"** and explains why.
 5. **Gives a full plan:**
    - buy zone and no-chase price;
@@ -77,16 +77,18 @@ The live copy is a regular **free Web Service**. Render's *Blueprint* flow asks 
 - Full backtests need full history, so the server refuses to run them. Run them locally, then re-export the seed (see `HANDOFF.md`).
 - For persistence, use a paid instance with a disk and point `TT_DATA_DIR` at it.
 
-## Tabs
+## Screens
 
-| Tab | What it does |
+On a phone the five sections sit in a bottom bar; on a computer they are tabs under the header.
+
+| Screen | What it does |
 |---|---|
-| Today | Regime, breadth chart, the pick (or why there is none), candidates checked and why any were rejected, PDF button |
-| Calls | Paper track record (win rate, expectancy, P&L after charges), open/planned calls, old calls and a per-call timeline. You can log a manual buy/sell, one averaging tranche, or mark a call as a live trade |
-| Watchlist | Your list; **upcoming** stocks (within 3% of a 52-week-high breakout); **stocks to average** (open positions below entry, with the cause of the fall and the verdict); today's signals by strategy |
-| Strategy Lab | All rule sets backtested for the full period, 2021–23 and 2024–now. Includes ±20% robustness, idle-cash scenario, equity curve, yearly returns, exit reasons, and an honest comparison with Nifty 500 buy-and-hold |
-| Chat | `analyse TCS`, `pdf today`, `pdf TCS`, `average`, `upcoming`, `regime`, `holdings`, `watch X`, `bought 12 at 1450`, `help` |
-| Data & Sources | Sync log, the files rejected by the two-date check, and source tiers |
+| Today | Market health in one line, a **What to do** list, and the **trade ticket** for a new pick. The ticket shows the buy price, stop-loss, both targets, share count, the most you can lose, four steps for placing the order, and the checks the stock passed. It has **Copy order details**, **I bought it** and **Skip this trade** buttons. Below it, each open trade shows a price ladder (stop → buy → targets, with today's price), P&L and its next step |
+| My trades | Every pick and what happened to it, with win/loss counts, P&L and a date filter. Tap a trade for its history and to log a sale, an add, or that you hold it with real money |
+| Stocks | Check any NSE stock against the rules (buy / wait / avoid, with levels), your watchlist, stocks close to a buy signal, and stocks near a 52-week high |
+| Results | Paper record against the 30-trade goal, what the backtest says to expect, yearly return against the Nifty 500, and (folded away) the strategy comparison, **Run backtests** and every backtest trade |
+| Ask | Chat: `analyse TCS`, `pdf today`, `holdings`, `bought 12 at 1450`, `/` for commands |
+| Data & sources | Linked from the NSE date in the header and the footer: sync log, rejected files and source tiers |
 
 ## Trust rules
 
@@ -127,6 +129,7 @@ Every rule set in the catalog is backtested on NSE data. Signals start in Januar
 - Stop at 2.5×ATR.
 - Book ⅓ at T1 (1.5R) and ⅓ at T2 (3R), then trail the rest at 3×ATR.
 - Time exit on day 45.
+- At most 8 open positions, 2 per industry and 8 new entries per month (the live scan enforces the same caps).
 
 **Costs and tax:**
 - STT, stamp duty, exchange charges, SEBI fee, GST and DP charges.
@@ -140,17 +143,23 @@ A rule set qualifies only if it meets all of these:
 
 Among the qualifiers, the app picks the one with the best **worst-period** return after costs and tax.
 
-## What the backtest found (NSE data to 23 Nov 2026)
+## What the backtest found (NSE data to 26 Nov 2026)
 
-| | S3 pullback (active) | S2 breakout | S1 monthly momentum | Nifty 500 buy-and-hold |
-|---|---|---|---|---|
-| Trades | 299 | 334 | 302 | – |
-| Win rate | 55% | 48% | 38% | – |
-| Expectancy per trade | +2.9% | +1.5% | +1.8% | – |
-| CAGR after costs and 20% STCG | 7.8% | 4.2% | 6.5% | 13.0% (price index) |
-| CAGR, idle cash earning ~5% | 11.1% | 7.3% | 10.2% | – |
-| Max drawdown | −21% | −24% | −23% | −19% |
-| 2024–now CAGR | 4.7% | 5.4% | −1.6% | 7.1% |
+| | S3 pullback (active) | S3R pullback + beats Nifty | S2 breakout | S1 monthly momentum | Nifty 500 buy-and-hold |
+|---|---|---|---|---|---|
+| Trades | 291 | 298 | 325 | 302 | – |
+| Win rate | 53% | 53% | 47% | 38% | – |
+| Expectancy per trade | +2.9% | +2.5% | +1.0% | +1.8% | – |
+| CAGR after costs and 20% STCG | 7.3% | 6.4% | 2.1% | 6.5% | 13.2% (price index) |
+| CAGR, idle cash earning ~5% | 10.6% | 9.7% | 5.2% | 10.2% | – |
+| Max drawdown | −22% | −22% | −23% | −23% | −19% |
+| 2024–now CAGR | 3.6% | 2.3% | 4.2% | −1.6% | 7.6% |
+
+**Relative strength did not help.** S3R adds "outperformed the Nifty 500 over both 3 and 6 months" to S3. It made every measure slightly worse, so S3 stays active.
+
+**The monthly entry cap has a cost.** Capping new entries at 8 a month skips 8 S3 trades over 2021–2026. That lowers S3's CAGR from 7.8% to 7.3%, because the skipped trades were mostly dip-buys in busy months. The cap stays as a risk limit; raise `MAX_NEW_ENTRIES_PER_MONTH` in `tt/config.py` to trade every signal.
+
+**The quality check is live only.** It is not part of the backtest: NSE offers no point-in-time history of quarterly results for 500 stocks back to 2020. Debt is not checked, because quarterly filings carry no balance sheet.
 
 **No rule set beat simply holding the Nifty 500** over 2021–2026 after costs and tax. That matches the research plan: keep most money in an index core and run this as a small, rule-based satellite. The app shows this comparison in the Strategy Lab.
 
@@ -201,4 +210,4 @@ HANDOFF.md  project status, decisions, open items and next steps
 python -m pytest -q
 ```
 
-26 tests: core calculations (charges, tax, trade-plan levels, expiry, confidence, corporate actions, price cross-check, password gate, synthetic backtest) and offline end-to-end API and tracker flows. The tests never touch the network or the real database.
+55 tests: core calculations (charges, tax, trade-plan levels, expiry, confidence, corporate actions, price cross-check, password gate, synthetic backtest, relative strength, quality check, portfolio caps) and offline end-to-end API and tracker flows. The tests never touch the network or the real database.
