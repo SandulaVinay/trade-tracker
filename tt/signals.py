@@ -162,7 +162,7 @@ def _row(p, sym: str, i: int = -1) -> dict:
     return out
 
 
-def market_facts(fr: dict, reg_row: pd.Series, d: str) -> list[dict]:
+def market_facts(fr: dict, reg_row: pd.Series, d: str, flows: bool = True) -> list[dict]:
     facts = []
     b, ix = fr.get("bhav") or {}, fr.get("index") or {}
     if b:
@@ -173,6 +173,8 @@ def market_facts(fr: dict, reg_row: pd.Series, d: str) -> list[dict]:
         facts.append(Fact("indices", "NSE index closes", f"Nifty 500 {reg_row['index']:.2f}, 200-DMA {reg_row['index_200dma']:.2f}",
                           ix["url"], ix["content_date"], ix["fetched_at"], ix["label_date"], tier=1,
                           date_check=two_date_check(ix["label_date"], ix["content_date"])).finalize().to_dict())
+    if not flows:  # NSE's FII/DII feed has only the latest day, so a replayed session leaves it out
+        return facts
     try:
         url, js = client.fii_dii()
         for r in js:
@@ -185,11 +187,36 @@ def market_facts(fr: dict, reg_row: pd.Series, d: str) -> list[dict]:
     return facts
 
 
-def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, create_call: bool = True) -> dict:
+def freshness_on(d: str) -> dict:
+    """Two-date-check status of the NSE files already loaded for one past session (no download)."""
+    row = store.q1("SELECT * FROM sync_log WHERE kind='bhav' AND date=?", (d,))
+    idx = store.q1("SELECT * FROM sync_log WHERE kind='index' AND date=?", (d,))
+    return {"expected": d, "latest": data_sync.latest_data_date(), "bhav": row, "index": idx,
+            "fresh": bool(row and row["status"] == "ok" and idx and idx["status"] == "ok")}
+
+
+def missed_sessions(upto: str) -> list[str]:
+    """Trading sessions from TRACK_START up to (not including) `upto` that have verified NSE files but no
+    completed scan, oldest first: evenings the app was not running, or every session on a fresh cloud
+    server whose disk was wiped. Capped at CATCHUP_MAX_SESSIONS, keeping the most recent."""
+    from .config import CATCHUP_MAX_SESSIONS, TRACK_START
+    rows = store.q("""SELECT b.date FROM sync_log b JOIN sync_log i ON i.kind='index' AND i.date=b.date AND i.status='ok'
+                      WHERE b.kind='bhav' AND b.status='ok' AND b.date >= ? AND b.date < ?
+                        AND b.date NOT IN (SELECT data_date FROM scans WHERE status IN ('pick','no_trade'))
+                      ORDER BY b.date""", (TRACK_START, upto))
+    return [r["date"] for r in rows][-CATCHUP_MAX_SESSIONS:]
+
+
+def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, create_call: bool = True,
+             as_of: str | None = None) -> dict:
+    """Daily scan for the latest session, or with `as_of` a replay of a past session that was missed
+    (the app was not running that evening). A replay sees only data up to that session."""
     run_at = store.now_ist()
     capital = capital or store.kv_get("capital") or DEFAULT_CAPITAL
-    fr = ensure_fresh()
+    fr = freshness_on(as_of) if as_of else ensure_fresh()
     result: dict = {"run_at": run_at.isoformat(), "freshness": fr, "capital": capital}
+    if as_of:
+        result["replayed"] = True
     if not fr["fresh"]:
         result.update(status="stale", message=f"No pick today: NSE data for {fr['expected']} is not available or "
                                               f"failed the two-date check (latest verified: {fr['latest']}).")
@@ -197,7 +224,7 @@ def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, c
         return result
     d = fr["expected"]
     start = (date.fromisoformat(d) - timedelta(days=560)).isoformat()
-    p = load_panel(start=start)
+    p = load_panel(start=start, end=d)
     if str(p.dates[-1].date()) != d:
         result.update(status="stale", message=f"Panel last date {p.dates[-1].date()} != expected {d}.")
         _save(d, result)
@@ -211,7 +238,7 @@ def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, c
                         "breadth": float(rr["breadth"]), "size_mult": size_mult, "date": d,
                         "history": [{"date": str(k.date()), "breadth": round(float(v["breadth"]), 4), "state": v["state"],
                                      "index": float(v["index"])} for k, v in reg.iloc[-120:].iterrows()]}
-    result["market_facts"] = market_facts(fr, rr, d)
+    result["market_facts"] = market_facts(fr, rr, d, flows=not as_of)
 
     key, m = active_strategy()
     strat = BY_KEY[key]
@@ -253,7 +280,7 @@ def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, c
         xc = cross_check_source(today)
         for sym in cands[:deep_checks]:
             xfact, xerr = cross_check_price(xc, sym, float(p.raw_close[sym].iloc[-1]), d)
-            chk = news.company_check(sym, p.names[sym], today, deep=True)
+            chk = news.company_check(sym, p.names[sym], today, deep=True, replay=bool(as_of))
             if xerr:
                 chk["block_reasons"].append(xerr)
                 chk["blocked"] = True
@@ -326,11 +353,16 @@ def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, c
         plan["surveillance_urls"] = chk["surveillance_urls"]
         plan["chart"] = [{"date": str(x.date()), "close": round(float(v), 2)} for x, v in p.raw_close[sym].iloc[-180:].dropna().items()]
         plan["why"] = _why(sym, row, strat, rr)
+        if as_of:
+            plan["replayed"] = True
         result.update(status="pick", pick=plan,
                       message=f"Pick for next session: {p.names[sym]} ({sym}) via {strat.name}.")
         if create_call:
             from . import tracker
             tracker.create_call(plan, d)
+    if as_of:
+        result["message"] += (f" (Caught up on {run_at:%d %b %Y}: the app was not running that evening, so this "
+                              f"session was replayed from saved NSE data.)")
     _save(d, result)
     return result
 

@@ -77,7 +77,9 @@ def _universe_prices() -> pd.DataFrame:
     return df
 
 
-def load_panel(symbols: list[str] | None = None, start: str | None = None) -> Panel:
+def load_panel(symbols: list[str] | None = None, start: str | None = None, end: str | None = None) -> Panel:
+    """Price panel from `start` to `end` (inclusive). `end` gives a point-in-time view for replaying a past
+    session: later prices, and corporate actions with a later ex-date, are left out."""
     uni = store.q("SELECT symbol,name,industry FROM universe")
     if symbols is None:
         symbols = [u["symbol"] for u in uni]
@@ -89,6 +91,8 @@ def load_panel(symbols: list[str] | None = None, start: str | None = None) -> Pa
     df = df[df["symbol"].isin(set(symbols))]
     if start:
         df = df[df["date"] >= pd.Timestamp(start)]
+    if end:
+        df = df[df["date"] <= pd.Timestamp(end)]
     if df.empty:
         raise RuntimeError("No price data loaded. Run a data sync first.")
 
@@ -119,6 +123,8 @@ def load_panel(symbols: list[str] | None = None, start: str | None = None) -> Pa
     idx = pd.DataFrame(store.q("SELECT name,date,close FROM index_prices"))
     if not idx.empty:
         idx["date"] = pd.to_datetime(idx["date"])
+        if end:
+            idx = idx[idx["date"] <= pd.Timestamp(end)]
         idx = idx.pivot(index="date", columns="name", values="close").sort_index()
 
     names = pd.Series({s: meta.get(s, {}).get("name", s) for s in c.columns})

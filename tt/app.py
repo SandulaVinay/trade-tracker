@@ -105,11 +105,22 @@ def _step(msg):
 def daily_pipeline():
     _step("Checking NSE trading calendar and syncing latest files (two-date check)")
     exp = signals.expected_data_date()
-    stats = data_sync.sync_range(exp - timedelta(days=10), exp)
+    start = exp - timedelta(days=10)
+    last = store.q1("SELECT MAX(data_date) d FROM scans WHERE status IN ('pick','no_trade')")["d"]
+    if last and date.fromisoformat(last) < start:  # the app was off for a while: fetch the gap too
+        start = max(date.fromisoformat(last) + timedelta(days=1), exp - timedelta(days=100))
+    stats = data_sync.sync_range(start, exp)
     _step(f"Sync: {stats}")
     store.kv_set("last_sync", {"at": store.now_ist().isoformat(), "stats": stats})
     from . import corp_actions
     _step(f"Corporate actions (splits/bonuses, refreshed weekly): {corp_actions.sync_all(max_age_days=7)}")
+    missed = signals.missed_sessions(exp.isoformat())
+    if missed:
+        _step(f"Catching up {len(missed)} session(s) with no scan yet: {', '.join(missed)}")
+        for d in missed:
+            tracker.update_all(red_flag_check=False, as_of=d)
+            r = signals.run_scan(as_of=d)
+            _step(f"{d}: {r.get('message')}")
     _step("Updating open and planned calls with the new session")
     t = tracker.update_all()
     _step(f"Tracker: {t}")
@@ -180,6 +191,20 @@ def scheduler():
         time.sleep(300)
 
 
+def keepalive(url: str):
+    """Ping our own public /healthz so a free Render instance never idles into sleep (which wipes its disk,
+    and with it the paper-trade record and ~11 minutes of downloaded NSE history)."""
+    import requests
+    from .config import KEEPALIVE_MINUTES
+    target = url.rstrip("/") + "/healthz"
+    while True:
+        time.sleep(KEEPALIVE_MINUTES * 60)
+        try:
+            requests.get(target, timeout=30)
+        except Exception as e:
+            log.warning("keep-alive ping failed: %s", e)
+
+
 def _start():
     import os
     if os.environ.get("TT_NO_SCHEDULER"):
@@ -190,6 +215,12 @@ def _start():
     if not getattr(app.state, "sched", None):
         app.state.sched = threading.Thread(target=scheduler, daemon=True)
         app.state.sched.start()
+    from .config import KEEPALIVE
+    url = os.environ.get("RENDER_EXTERNAL_URL")  # set by Render on web services
+    if KEEPALIVE and url and not getattr(app.state, "keepalive", None):
+        app.state.keepalive = threading.Thread(target=keepalive, args=(url,), daemon=True)
+        app.state.keepalive.start()
+        log.info("Keep-alive: pinging %s/healthz every few minutes", url)
 
 
 # ---------------------------------------------------------------- API

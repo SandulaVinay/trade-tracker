@@ -177,7 +177,7 @@ def _event_kinds(cid: int) -> list[str]:
 
 
 # ---------------------------------------------------------------- fixtures
-def _fake_company_check(symbol, company, today, deep=True):
+def _fake_company_check(symbol, company, today, deep=True, replay=False):
     return {"symbol": symbol, "blocked": False, "block_reasons": [], "warnings": [], "positives": [],
             "results": {}, "shareholding": {}, "facts": [], "surveillance_urls": {}, "results_event": None}
 
@@ -219,11 +219,11 @@ def offline():
                                                         "ban": [], "urls": {}})
         mp.setattr(news, "results_calendar", lambda: {})
         mp.setattr(news, "press_headlines", lambda company, symbol, today: [])
-        mp.setattr(news, "latest_results", lambda symbol: {})
+        mp.setattr(news, "latest_results", lambda symbol, as_of=None: {})
         mp.setattr(news, "shareholding", lambda symbol: {})
         mp.setattr(signals, "holidays", lambda: set(HOLIDAYS))
         mp.setattr(signals, "fo_context", lambda symbols, d: {})
-        mp.setattr(signals, "market_facts", lambda fr, reg_row, d: [])
+        mp.setattr(signals, "market_facts", lambda fr, reg_row, d, flows=True: [])
         mp.setattr(llm, "enabled", lambda: False)
         mp.setattr(store, "now_ist", lambda: FROZEN_NOW)
         _seed()
@@ -657,3 +657,63 @@ def test_pdf_generation_and_download(offline, api):
     r = api.post(f"/api/pdf/call/{cid}")
     assert r.status_code == 200 and (config.REPORTS_DIR / r.json()["pdf"]).exists()
     assert api.post("/api/pdf/call/999999").status_code == 404
+
+
+# ---------------------------------------------------------------- catch-up of missed sessions
+def _drop_scans_after(scan_id: int):
+    with store.tx() as cx:
+        cx.execute("DELETE FROM scans WHERE id > ?", (scan_id,))
+
+
+def test_replayed_scan_sees_only_data_up_to_that_session(offline):
+    first = store.q1("SELECT MAX(id) n FROM scans")["n"]
+    try:
+        before = _sessions_ending(END, 2)[0].isoformat()
+        sc = signals.run_scan(create_call=False, as_of=before)
+        assert sc["replayed"] is True and sc["regime"]["date"] == before
+        assert (sc.get("pick") or {}).get("symbol") != "EEE"   # EEE broke out on END, one session later
+        assert "Caught up" in sc["message"]
+        again = signals.run_scan(create_call=False, as_of=END.isoformat())
+        live = offline["scan"]["pick"]
+        assert again["status"] == "pick" and again["pick"]["symbol"] == "EEE" and again["pick"]["replayed"] is True
+        for k in ("buy_zone", "no_chase_above", "stop", "target1", "target2", "position"):
+            assert again["pick"][k] == live[k], k   # a replay gives the same plan as the live scan did
+    finally:
+        _drop_scans_after(first)
+
+
+def test_pipeline_catches_up_missed_sessions_in_order(monkeypatch):
+    from tt import app as appmod, corp_actions, data_sync
+    first = store.q1("SELECT MAX(id) n FROM scans")["n"]
+    cid = None
+    try:
+        d1, d2, d3 = add_session(), add_session(), add_session()   # the app was off for these evenings
+        monkeypatch.setattr(config, "TRACK_START", d1)
+        assert signals.missed_sessions(d3) == [d1, d2]           # d3 is today's session: the normal scan
+        now = datetime.fromisoformat(d3).replace(hour=19, tzinfo=config.IST)
+        monkeypatch.setattr(store, "now_ist", lambda: now)
+        monkeypatch.setattr(data_sync, "sync_range", lambda a, b, **k: {"ok": 0})
+        monkeypatch.setattr(corp_actions, "sync_all", lambda **k: {})
+        appmod.daily_pipeline()
+        rows = store.q("SELECT data_date, status, result FROM scans WHERE id > ? ORDER BY id", (first,))
+        assert [r["data_date"] for r in rows] == [d1, d2, d3]
+        assert [bool(store.loads(r["result"]).get("replayed")) for r in rows] == [True, True, False]
+        assert all(r["status"] in ("pick", "no_trade") for r in rows)
+        assert signals.missed_sessions(d3) == []                 # a second run replays nothing
+
+        # a hole before later scans is caught up too, without rewinding calls already walked past it
+        with store.tx() as cx:
+            cx.execute("DELETE FROM scans WHERE id > ? AND data_date = ?", (first, d1))
+        assert signals.missed_sessions(d3) == [d1]
+        cid = tracker.create_call(make_plan("AAA", atr=2.0), d2)
+        tracker.update_all(red_flag_check=False)                 # walked to d3
+        active = "SELECT id, last_date, status, qty_open FROM calls WHERE status IN ('open','planned') ORDER BY id"
+        before = store.q(active)
+        assert any(r["last_date"] == d3 for r in before), before   # something to protect
+        tracker.update_all(red_flag_check=False, as_of=d1)
+        assert store.q(active) == before
+    finally:
+        _drop_scans_after(first)
+        with store.tx() as cx:   # leave no extra open call for later tests
+            cx.execute("DELETE FROM call_events WHERE call_id IN (SELECT id FROM calls WHERE id = ?)", (cid,))
+            cx.execute("DELETE FROM calls WHERE id = ?", (cid,))

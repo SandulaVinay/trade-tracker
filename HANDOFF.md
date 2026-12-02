@@ -1,6 +1,6 @@
 # Handoff: Trade Tracker rebuild
 
-Last updated **30 Nov 2026**. Read this first when picking the project up. For usage, see `README.md`.
+Last updated **2 Dec 2026**. Read this first when picking the project up. For usage, see `README.md`.
 
 ## Where things stand
 
@@ -8,13 +8,13 @@ Last updated **30 Nov 2026**. Read this first when picking the project up. For u
 |---|---|
 | Code | Branch `rebuild/quant-trade-tracker`, pushed. Commits `a9b24ef` (rebuild) and `be59c76` (login and Render support), plus this docs commit |
 | Pull requests | PR #1 (rebuild) and the 30 Nov follow-up PR (strategy rules + dashboard redesign) are **merged into `main`**. The branch `rebuild/quant-trade-tracker` is kept because Render deploys from it |
-| Tests | `python -m pytest -q` gives **57 passed** (all offline) |
+| Tests | `python -m pytest -q` gives **59 passed** (all offline) |
 | Live site | https://trade-tracker-nse.onrender.com: Render **free** Web Service `trade-tracker-nse` (id `srv-dc28hlt6e07s73b32rlg`, Ohio), deployed from the branch above. Login: any username plus `TT_PASSWORD` from the service's Environment tab |
 | Other Render service | `ttd-1` (Docker) already existed in the account; untouched |
-| Local copy | Full history Jan 2020 – 30 Nov 2026 in `data/tracker.db` (~570 MB, git-ignored). **The local app is not running now.** Start it with `python -m tt.app` |
+| Local copy | Full history Jan 2020 – 2 Dec 2026 in `data/tracker.db` (~570 MB, git-ignored). **The local app is not running now.** Start it with `python -m tt.app` |
 | Active strategy | **S3, pullback in an uptrend** (robust winner) |
 | First pick (paper) | **Piramal Pharma (PPLPHARMA)**, signal on 23 Nov 2026: buy zone ₹234.80–239.00, stop ₹215.85, T1 ₹268.45, T2 ₹300, 80 shares at half size |
-| Local calls | #1 HONASA (S2): cancelled before any fill. #2 PPLPHARMA: paper-filled 25 Nov at ₹228.00 (opened below the buy zone), 80 shares, ₹239.93 on 30 Nov. #3 ADANIPORTS (S3, signal 30 Nov): *planned*, buy zone ₹1,842.10–1,865.90, stop ₹1,735.20, T1 ₹2,032.20, T2 ₹2,210.40, 26 shares |
+| Local calls (NSE close 2 Dec) | #1 HONASA (S2): cancelled before any fill. Open, all paper except #2: #2 PPLPHARMA (23 Nov) 80 @ ₹228.00, switched to *live* on 30 Nov; #6 ENGINERSIN (25 Nov, caught up) 106 @ ₹288.00; #7 SONACOMS (27 Nov, caught up) 26 @ ₹880.00; #3 ADANIPORTS (30 Nov) 26 @ ₹1,865.00; #4 CUB (1 Dec, caught up) 143 @ ₹230.10. #5 GABRIEL (2 Dec): *planned*, buy zone ₹1,434.55–1,467.25, stop ₹1,287.50, 10 shares. All five open calls were in profit at the 2 Dec close |
 
 ## What was built (summary)
 
@@ -64,9 +64,27 @@ Closed the open items from the "strategy rules" review and the earlier gaps list
 - Backtests re-run on data to 26 Nov and `seed/backtests.json` re-exported.
 - **Dashboard redesign** (`web/`): five screens (Today, My trades, Stocks, Results, Ask), with Data & sources linked from the header. Today is built around a trade ticket and a "What to do" list from the new `/api/home` endpoint, which uses `tracker.positions()` / `tracker.next_steps()`. "I bought it" switches a call to real money and logs the fill. Phones get a bottom bar, and dark mode follows the system.
 
+## 2 Dec 2026 update: missed evenings and the sleeping live site
+
+**Problem.** The live site lost its paper calls and was slow to open. A free Render instance sleeps after 15 idle minutes, and each sleep wipes its disk. Every visit then started with an ~11-minute history download, and calls made on earlier evenings were gone. Locally, the evenings the app was not running (25 Nov, 27 Nov, 1 Dec) had no scan at all, so no call was made for them.
+
+**Fix.**
+- **Catch-up replay** (`signals.missed_sessions`, `run_scan(as_of=...)`, `tracker.update_all(as_of=...)`, `market.load_panel(end=...)`). Each pipeline run replays every session since `TT_TRACK_START` that has verified NSE files but no completed scan, oldest first. For each one it walks the tracker to that day, then scans with data only up to that day. Point-in-time differences:
+  - F&O ban list: uses that day's list.
+  - Results filings and press: only items published by that day.
+  - ASM/GSM: NSE publishes no history, so the current lists are used.
+  - FII/DII flows: left out.
+
+  `update_all` never moves a call back in time. A test checks that a replay of the live scan's day gives the same plan.
+- **Keep-awake:** on Render, the server pings its own `/healthz` every 10 minutes (`TT_KEEPALIVE=0` to disable).
+- **Local record rebuilt on 2 Dec:**
+  - three missed sessions were replayed: 25 Nov ENGINERSIN, 27 Nov SONACOMS, 1 Dec CUB;
+  - today's scan picked GABRIEL;
+  - the database was backed up first.
+
 ## Known gaps and open items
 
-- **Free Render tier.** Disk is wiped on every sleep, restart or deploy, so **live paper trades are lost**, history is re-downloaded (~11 min), and the 18:45 scan runs only if the site is awake. Options: a keep-alive ping (free, no persistence guarantee) or a paid instance with a disk. This is the owner's decision.
+- **Free Render tier.** The keep-awake ping (2 Dec) stops the idle sleep, but the disk is still wiped on every restart or deploy. The paper calls are then rebuilt by the catch-up replay; hand-entered data on the live copy ("I bought it", sales, watchlist, capital, chat) is lost. Staying awake uses up to 744 of the account's 750 free hours a month, shared with `ttd-1`. A durable record needs a paid disk or an external store (e.g. a private GitHub repo written with a token the owner creates).
 - **Not backtested:** the averaging rule, the quality check and the F&O open-interest context. Demergers are not adjusted.
 - **Survivorship bias:** the backtest uses today's Nifty 500 list. Point-in-time membership could be rebuilt from NSE index-change notices.
 - **Untested at scale:** the optional LLM path (no key configured) and Tier-2 press parsing on many stocks.
@@ -82,7 +100,7 @@ python -m tt.data_sync                # catch up NSE history manually
 ```
 
 ```powershell
-python -m pytest -q                   # 57 tests, offline
+python -m pytest -q                   # 59 tests, offline
 ```
 
 **Refreshing the live site's backtest results:**
@@ -95,4 +113,5 @@ python -m pytest -q                   # 57 tests, offline
 ## Suggested next steps
 
 1. Run the local app every evening, or leave it running, and paper-trade for 30+ calls before risking money. Then compare live expectancy with the backtest in the Calls tab.
-2. Decide on the live site: add a keep-alive ping (free, no persistence guarantee) or a paid instance with a disk (persistent).
+2. Decide whether the live site's hand-entered data must survive deploys: a paid instance with a disk, or an external store.
+3. Check that `ttd-1` is not using free hours, or suspend it, so the keep-awake site stays within Render's 750 hours.

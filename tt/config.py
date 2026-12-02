@@ -40,6 +40,16 @@ HISTORY_START = "2020-01-01"
 HISTORY_DAYS = int(os.environ.get("TT_HISTORY_DAYS", "0") or 0)   # 0 = full history from HISTORY_START
 SEED_DIR = ROOT / "seed"
 
+# Paper-trade record. When the app (or a free cloud server, whose disk is wiped on sleep or deploy) was not
+# running on a trading evening, the next start replays each missed session in order from NSE data, so no
+# day's call is skipped. A server with no scans at all rebuilds the record from TRACK_START.
+TRACK_START = os.environ.get("TT_TRACK_START", "2026-11-23")
+CATCHUP_MAX_SESSIONS = int(os.environ.get("TT_CATCHUP_SESSIONS", "60") or 60)
+# Free Render web services sleep after 15 idle minutes and lose their disk. When RENDER_EXTERNAL_URL is set,
+# the server pings its own /healthz every KEEPALIVE_MINUTES so it stays awake (TT_KEEPALIVE=0 turns this off).
+KEEPALIVE = os.environ.get("TT_KEEPALIVE", "1") != "0"
+KEEPALIVE_MINUTES = 10
+
 # Bhavcopy is normally published ~18:00 IST. Daily scan runs after this time.
 DAILY_SCAN_HOUR_IST = 18
 DAILY_SCAN_MINUTE_IST = 45

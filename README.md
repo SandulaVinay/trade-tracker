@@ -38,7 +38,9 @@ python -m tt.data_sync
 
 Then open **Strategy Lab → Run backtests**. The app picks the robust winner and uses it for the daily scans.
 
-While the app runs, the daily scan starts by itself after **18:45 IST** on NSE trading days. **Sync + scan now** runs it any time.
+While the app runs, the daily scan starts by itself after **18:45 IST** on NSE trading days. **Update now** runs it any time.
+
+**Missed evenings are caught up.** If the app was not running on a trading evening, the next start replays every missed session since `TT_TRACK_START` (23 Nov 2026), oldest first. Each replay sees only the NSE data up to that session, so it picks the same stock the live scan would have picked. Paper fills, stops and targets then follow the real prices. Replayed plans say "Caught up on …" in their history. Two inputs can differ from a live scan: NSE keeps no history of the ASM/GSM lists or FII/DII flows, so a replay uses today's ASM/GSM lists and leaves the flows out.
 
 The local copy keeps everything in `data/` (SQLite, price cache, PDFs), so your paper-trade record survives restarts. Use the local copy for a lasting track record.
 
@@ -66,16 +68,17 @@ The live copy is a regular **free Web Service**. Render's *Blueprint* flow asks 
 **On first start** the server:
 - downloads about 18 months of NSE history (enough for the daily scan), about 11 minutes;
 - loads backtest results from `seed/backtests.json` (produced on full local history);
-- runs the scan.
+- rebuilds the paper-trade record by replaying every session since `TT_TRACK_START` (up to 60 sessions), then runs today's scan.
+
+**Keep-awake.** Render sets `RENDER_EXTERNAL_URL`, and the server then pings its own `/healthz` every 10 minutes, so it does not sleep. Pages open at once and the 18:45 scan runs every evening. `TT_KEEPALIVE=0` turns this off.
 
 **NSE access from Render works.** On 24 Nov 2026 all 760 history files and the corporate-actions API for 501 stocks downloaded with 0 errors. After logging in, `/api/nse-check` re-tests it.
 
 **Free-tier limits:**
-- The service sleeps after about 15 minutes without visits, and the next visit takes up to a minute to wake it.
-- The disk is wiped on every sleep, restart or deploy. History is re-downloaded on wake, and **paper-trade records on the live copy are lost**.
-- The 18:45 IST scan only runs if the service is awake at that time.
+- **750 free instance hours per month, shared by every free service in the Render account.** Staying awake all month uses up to 744 of them. If another free service in the account (such as `ttd-1`) also runs for more than about 6 hours, Render suspends the free services until the next month.
+- The disk is still wiped on every restart or deploy. The server then re-downloads history (about 11 minutes) and replays the paper calls from NSE data. Anything entered by hand on the live copy is lost: "I bought it", "I sold", averaging, watchlist, capital and chat.
 - Full backtests need full history, so the server refuses to run them. Run them locally, then re-export the seed (see `HANDOFF.md`).
-- For persistence, use a paid instance with a disk and point `TT_DATA_DIR` at it.
+- For a record that survives deploys, use a paid instance with a disk and point `TT_DATA_DIR` at it.
 
 ## Screens
 
@@ -180,6 +183,9 @@ Environment variables:
 | `TT_HISTORY_DAYS` | Keep only this many days of history (cloud); `0` means full history from 2020 |
 | `PORT`, `TT_HOST` | Server port and host (binds `0.0.0.0` when `PORT` is set) |
 | `TT_NO_SCHEDULER` | Turn off the background daily scan and the first-start download (used by tests) |
+| `TT_TRACK_START` | First session of the paper-trade record; missed sessions from here on are replayed (default `2026-11-23`) |
+| `TT_CATCHUP_SESSIONS` | Most sessions replayed in one catch-up (default 60) |
+| `TT_KEEPALIVE` | `0` stops the Render server pinging itself to stay awake (default on when `RENDER_EXTERNAL_URL` is set) |
 | `TT_LLM_PROVIDER`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `TT_OLLAMA_URL`, `TT_OLLAMA_MODEL` | Optional AI |
 
 ## Project layout
@@ -210,4 +216,4 @@ HANDOFF.md  project status, decisions, open items and next steps
 python -m pytest -q
 ```
 
-57 tests: core calculations (charges, tax, trade-plan levels, expiry, confidence, corporate actions, price cross-check, password gate, synthetic backtest, relative strength, quality check, portfolio caps, live-trade target booking, averaging guard) and offline end-to-end API and tracker flows. The tests never touch the network or the real database.
+59 tests: core calculations (charges, tax, trade-plan levels, expiry, confidence, corporate actions, price cross-check, password gate, synthetic backtest, relative strength, quality check, portfolio caps, live-trade target booking, averaging guard) and offline end-to-end API and tracker flows, including the catch-up of missed sessions. The tests never touch the network or the real database.

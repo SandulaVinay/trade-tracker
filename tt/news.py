@@ -90,13 +90,18 @@ def _xbrl_val(x: str, tag: str, ctx: str = "OneD") -> str | None:
     return m.group(1).strip() if m else None
 
 
-def latest_results(symbol: str) -> dict:
-    """Latest quarterly consolidated (fallback standalone) results from NSE integrated filings + YoY."""
+def latest_results(symbol: str, as_of: date | None = None) -> dict:
+    """Latest quarterly consolidated (fallback standalone) results from NSE integrated filings + YoY.
+    With `as_of`, filings published after that day are ignored (point-in-time view for a replayed session)."""
     try:
         url, js = client.api(f"integrated-filing-results?index=equities&symbol={quote_plus(symbol)}")
     except Exception as e:
         return {"error": f"results API failed: {e}"}
-    fins = [r for r in js.get("data", []) if "Financial" in (r.get("type") or "") and r.get("xbrl")]
+
+    def filed_by(r) -> bool:
+        d = _parse_nse_dt(r.get("broadcast_Date"))
+        return as_of is None or d is None or d.date() <= as_of
+    fins = [r for r in js.get("data", []) if "Financial" in (r.get("type") or "") and r.get("xbrl") and filed_by(r)]
     if not fins:
         return {"error": "no integrated financial filings found"}
 
@@ -246,6 +251,8 @@ def press_headlines(company: str, symbol: str, today: date) -> list[Fact]:
             pub = parsedate_to_datetime(it.findtext("pubDate"))
         except Exception:
             continue
+        if pub.date() > today:  # published after the session being checked (replay)
+            continue
         title = it.findtext("title") or ""
         red, pos = classify(title)
         f = Fact(key=f"news:{hash(title) & 0xffffffff}", label=src.text if src is not None else "Press",
@@ -289,11 +296,23 @@ def quality_gate(res: dict) -> tuple[list[str], list[str]]:
 
 
 # ---------------------------------------------------------------- combined check
-def company_check(symbol: str, company: str, today: date, deep: bool = True) -> dict:
-    """Run every check for one stock. Returns verdict with facts and reasons."""
+def company_check(symbol: str, company: str, today: date, deep: bool = True, replay: bool = False) -> dict:
+    """Run every check for one stock. Returns verdict with facts and reasons.
+
+    replay=True checks a past session: the F&O ban list for that day, and only filings and press published
+    by then. NSE publishes no history of ASM/GSM lists, so those use the current lists."""
     surv = surveillance_lists()
     reasons_block, warnings, positives = [], [], []
     facts: list[dict] = []
+    if replay:
+        surv = dict(surv)
+        try:
+            f = client.fo_ban(today)
+            surv["ban"], surv["urls"] = f.data, {**surv.get("urls", {}), "ban": f.url}
+        except Exception as e:
+            log.warning("fo_ban %s: %s", today, e)
+            surv["ban"] = []
+            warnings.append(f"F&O ban list for {today} unavailable (not checked)")
 
     if symbol in surv.get("asm", []):
         reasons_block.append("Under NSE ASM surveillance")
@@ -319,7 +338,7 @@ def company_check(symbol: str, company: str, today: date, deep: bool = True) -> 
 
     res, sh, press = {}, {}, []
     if deep:
-        res = latest_results(symbol)
+        res = latest_results(symbol, as_of=today)
         sh = shareholding(symbol)
         press = press_headlines(company, symbol, today)
         for f in press:
