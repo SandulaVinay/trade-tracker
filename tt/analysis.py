@@ -7,7 +7,7 @@ from datetime import date, timedelta
 
 import pandas as pd
 
-from . import news, nse, signals, store, tradeplan
+from . import explain, news, nse, signals, store, tradeplan
 from .config import DEFAULT_CAPITAL, DEEP_CHECK_BUDGET_S, DEEP_CHECK_TIMEOUT_REASON, REGIME_PARTIAL_SIZE
 from .market import compute_indicators, load_panel, regime_series
 from .strategies import BY_KEY, base_filter
@@ -82,15 +82,24 @@ def analyse(symbol: str, deep: bool = True) -> dict:
     plan["industry"] = p.industry.get(symbol, "Unknown")
     rsi2 = p.ind["rsi2"][symbol].iloc[-1]
     plan["indicators"]["rsi2"] = round(float(rsi2), 2) if pd.notna(rsi2) else None
-    plan["why"] = (signals._why(symbol, row, BY_KEY[fired[0]], reg) if fired else
-                   [f"No strategy signal on {d}: this is NOT a buy setup. Levels are shown for reference only.",
-                    f"Passes base trend/liquidity filters: {'yes' if passes_base else 'no'}."])
     if deep:
         chk = _bounded_company_check(symbol, p.names.get(symbol, symbol), date.fromisoformat(d))
         plan["company"] = {k: chk[k] for k in ("results", "shareholding", "warnings", "positives", "results_event")}
         plan["company_facts"] = chk["facts"]
         plan["surveillance_urls"] = chk["surveillance_urls"]
         plan["blocked"] = chk["block_reasons"]
+    # conditions are checked against the active strategy; reasons explain the strategy that fired, if any
+    strat = BY_KEY[fired[0] if fired else key]
+    regime = {"state": reg["state"], "breadth": float(reg["breadth"])}
+    plan["explain"] = explain.build(strat, row, p.names.get(symbol, symbol), plan["industry"], regime, None,
+                                    plan.get("company") if deep else None, (m or {}).get("full", {}),
+                                    blocked=plan.get("blocked"), history=explain.stock_history(strat, p, symbol, end=d))
+    if not fired:
+        plan["explain"]["reasons"] = [
+            f"No strategy signal on {d}: this is NOT a buy setup. Levels are shown for reference only.",
+            f"Passes the liquidity and uptrend filters: {'yes' if passes_base else 'no'}. "
+            "The conditions below show which buy rules it misses."]
+    plan["why"] = plan["explain"]["reasons"]
     plan["chart"] = [{"date": str(x.date()), "close": round(float(v), 2)} for x, v in p.raw_close[symbol].iloc[-180:].dropna().items()]
     return {"symbol": symbol, "data_date": d, "fresh": fr["fresh"], "signals_fired": fired, "passes_base": passes_base,
             "regime": {"state": reg["state"], "breadth": float(reg["breadth"]), "index": float(reg["index"]),

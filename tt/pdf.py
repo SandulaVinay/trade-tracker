@@ -9,7 +9,7 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from . import store
+from . import explain, store
 from .config import REPORTS_DIR
 
 ss = getSampleStyleSheet()
@@ -61,6 +61,29 @@ def plan_pdf(plan: dict, scan: dict | None = None, title: str | None = None) -> 
                   f"breadth {r['breadth']:.0%} of Nifty 500 stocks above their own 200-DMA. Position size x{r['size_mult']}.")]
 
     el += [_p("2. Why this stock", H2)] + [_p("- " + w) for w in plan.get("why", [])]
+    ex = plan.get("explain") or {}
+    if ex:
+        st = ex.get("strategy") or {}
+        el += [_p(f"Strategy: {st.get('name')} ({st.get('key')}). {st.get('summary', '')}")]
+        el += [_p("- " + h, S) for h in st.get("how", [])]
+        mark = {True: "Met", False: "NOT met", None: "Not checked"}
+        crows = [["Group", "Buy condition", "Value", "Result"]] + [
+            [_p(c["group"], S), _p(c["rule"], S), _p(str(c["value"]), S), mark[c["ok"]]] for c in ex.get("conditions", [])]
+        h = ex.get("history") or {}
+        if h:
+            el += [_p(f"Past trades in {sym} with this strategy (every buy signal since {h['since']}, same rules, after costs)")]
+            if h.get("trades"):
+                el += [_p(f"Bought {h['trades']} times: won {h['wins']} (avg {_pct(h.get('avg_gain'))}), lost {h['losses']} "
+                          f"(avg {_pct(h.get('avg_loss'))}); {_pct(h.get('avg_ret'))} per trade on average; best "
+                          f"{_pct(h.get('best'))}, worst {_pct(h.get('worst'))}.", S)]
+                hrows = [["Bought", "Price", "Sold", "Price", "Result", "Why it ended"]] + [
+                    [t["entry_date"], f"Rs {t['entry']}", t["exit_date"], f"Rs {t['avg_exit']}", _pct(t["ret"]),
+                     explain.EXIT_WORDS.get(t["reason"], t["reason"] or "-")] for t in h.get("recent", [])]
+                el += [_table(hrows, [26 * mm, 26 * mm, 26 * mm, 26 * mm, 22 * mm, 54 * mm])]
+            else:
+                el += [_p("No trades in this stock with this strategy in that period.", S)]
+        el += [_p(f"Buy conditions: {ex.get('met')} of {ex.get('total')} met"),
+               _table(crows, [34 * mm, 78 * mm, 48 * mm, 20 * mm])]
     pos = plan["position"]
     rows = [["Item", "Value"],
             ["Buy zone", f"Rs {plan['buy_zone'][0]} - {plan['buy_zone'][1]}"],

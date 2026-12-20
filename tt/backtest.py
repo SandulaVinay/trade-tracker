@@ -41,13 +41,55 @@ class Pos:
     t1_i: int = -1
     t2_i: int = -1
     highest: float = 0.0
+    intraday: bool = False   # filled by a limit order during the day (not at the open)
+
+
+def precompute(s: Strategy, p: Panel) -> tuple:
+    sig, score = signals(s, p)
+    return sig, score, regime_series(p), (rank_frame(p) if s.rank_exit_n else None)
+
+
+def stock_record(s: Strategy, p: Panel, sym: str, start: str | None = None, end: str | None = None,
+                 pre: tuple | None = None, recent: int = 5) -> dict:
+    """How the strategy did on one stock: every past buy signal it gave, traded with the same entry, stop,
+    targets and exits (one position at a time, after costs). Trades still open at `end` are not counted."""
+    start = start or FIRST_TRADABLE
+    # indicators need ~200 sessions of history: of the panel, and of the stock itself (a recent listing)
+    listed = p.close[sym].first_valid_index() if sym in p.close else None
+    k = (p.dates.get_loc(listed) if listed is not None else 0) + 200
+    since = max(pd.Timestamp(start), p.dates[min(len(p.dates) - 1, k)])
+    res = run(s, p, start=str(since.date()), end=end, only=sym, pre=pre)
+    t = res["trades"]
+    wins = [x["ret"] for x in t if x["pnl"] > 0]
+    losses = [x["ret"] for x in t if x["pnl"] <= 0]
+    mean = lambda v: round(float(np.mean(v)), 4) if v else None
+    num = lambda v: round(float(v), 4)
+    return {"symbol": sym, "strategy": s.key, "since": str(since.date()),
+            "until": end or str(p.dates[-1].date()), "trades": len(t), "wins": len(wins), "losses": len(losses),
+            "win_rate": round(len(wins) / len(t), 4) if t else None,
+            "avg_gain": mean(wins), "avg_loss": mean(losses), "avg_ret": mean([x["ret"] for x in t]),
+            "best": num(max(x["ret"] for x in t)) if t else None,
+            "worst": num(min(x["ret"] for x in t)) if t else None,
+            "avg_hold_days": round(float(np.mean([x["hold_days"] for x in t])), 1) if t else None,
+            "recent": [{"entry_date": x["entry_date"], "exit_date": x["exit_date"], "entry": float(x["entry"]),
+                        "avg_exit": float(x["avg_exit"]), "ret": num(x["ret"]), "hold_days": int(x["hold_days"]),
+                        "reason": x["reason"]}
+                       for x in t[-recent:]][::-1]}
 
 
 def run(s: Strategy, p: Panel, start: str | None = None, end: str | None = None,
-        stop_atr: float = STOP_ATR, trail_atr: float = TRAIL_ATR, cash_yield: float = 0.0) -> dict:
-    sig, score = signals(s, p)
-    reg = regime_series(p)
-    ranks = rank_frame(p) if s.rank_exit_n else None
+        stop_atr: float = STOP_ATR, trail_atr: float = TRAIL_ATR, cash_yield: float = 0.0,
+        entry: str = "open", entry_k: float = 0.0, only: str | None = None, pre: tuple | None = None) -> dict:
+    """entry: how the day-after-signal buy is filled from that day's OHLC.
+    "open"  - market order at the open, skipped above the no-chase price (signal close + CHASE_ATR x ATR).
+    "limit" - limit order at signal close + entry_k x ATR: fills at the open if it opens at or below the
+              limit, else at the limit if the day's low reaches it, else no trade.
+    "dip"   - limit order at (today's open - entry_k x ATR), placed after the open (open must be below no-chase).
+    A position filled during the day is checked against its stop with that day's low, but targets are only
+    counted from the next session (the high may have come before the fill).
+    only: trade just this symbol (every signal it gave, one position at a time), for its own track record.
+    pre: (sig, score, regime, ranks) from precompute(), to replay many symbols without recomputing them."""
+    sig, score, reg, ranks = pre or precompute(s, p)
     O, H, L, C = (x.values for x in (p.open, p.high, p.low, p.close))
     ATR = p.ind["atr"].values
     syms = list(p.close.columns)
@@ -66,6 +108,7 @@ def run(s: Strategy, p: Panel, start: str | None = None, end: str | None = None,
     tax_paid = 0.0
     pending: list[tuple[str, float, float]] = []  # (sym, signal close, atr) from yesterday
     month_entries: dict[str, int] = {}  # "YYYY-MM" -> new positions opened that month
+    missed = 0   # candidates whose limit order did not fill
 
     def fy(i):
         d = dates[i]
@@ -115,12 +158,37 @@ def run(s: Strategy, p: Panel, start: str | None = None, end: str | None = None,
                     continue
                 j = col[sym]
                 op = O[i, j]
-                if not np.isfinite(op) or op > ref + CHASE_ATR * a:
+                if not np.isfinite(op):
                     continue
                 stop = ref - stop_atr * a
                 if op <= stop:
                     continue
-                fill = op * (1 + SLIPPAGE)
+                intraday = False
+                if entry == "limit":
+                    lim = ref + entry_k * a
+                    if op <= lim:
+                        px = op
+                    elif L[i, j] <= lim:
+                        px, intraday = lim, True
+                    else:
+                        missed += 1
+                        continue
+                elif entry == "dip":
+                    if op > ref + CHASE_ATR * a:
+                        continue
+                    lim = op - entry_k * a
+                    if entry_k <= 0:
+                        px = op
+                    elif L[i, j] <= lim and lim > stop:
+                        px, intraday = lim, True
+                    else:
+                        missed += 1
+                        continue
+                else:
+                    if op > ref + CHASE_ATR * a:
+                        continue
+                    px = op
+                fill = px * (1 + SLIPPAGE)
                 risk = fill - stop
                 qty = math.floor(eq_y * RISK_PER_TRADE * size_mult / risk)
                 qty = min(qty, math.floor(eq_y * MAX_POSITION_PCT * size_mult / fill))
@@ -137,7 +205,8 @@ def run(s: Strategy, p: Panel, start: str | None = None, end: str | None = None,
                 cash -= val + ch
                 r_ref = ref - stop
                 pos[sym] = Pos(sym, i, fill, qty, qty, stop, ref + TARGET1_R * r_ref, ref + TARGET2_R * r_ref,
-                               risk, val, charges=ch, highest=C[i, j] if np.isfinite(C[i, j]) else fill)
+                               risk, val, charges=ch, highest=C[i, j] if np.isfinite(C[i, j]) else fill,
+                               intraday=intraday)
                 sector_count[sec] = sector_count.get(sec, 0) + 1
                 month_entries[mkey] = month_entries.get(mkey, 0) + 1
         pending = []
@@ -155,6 +224,8 @@ def run(s: Strategy, p: Panel, start: str | None = None, end: str | None = None,
             if l <= ps.stop:
                 sell(ps, i, ps.stop, ps.qty, "stop" if ps.t1_i < 0 else "trailing stop")
                 continue
+            if ps.intraday and ps.entry_i == i:
+                continue   # bought during the day: targets and trailing start from the next session
             if s.plan_mode == "plan":
                 if ps.t1_i < 0 and h >= ps.t1:
                     q = max(1, int(round(ps.qty0 * T1_BOOK_FRACTION)))
@@ -193,7 +264,7 @@ def run(s: Strategy, p: Panel, start: str | None = None, end: str | None = None,
         row = sig_v[i]
         if row.any():
             cand = [(score_v[i, j] if np.isfinite(score_v[i, j]) else -1e9, syms[j], C[i, j], ATR[i, j])
-                    for j in np.flatnonzero(row) if np.isfinite(ATR[i, j])]
+                    for j in np.flatnonzero(row) if np.isfinite(ATR[i, j]) and (only is None or syms[j] == only)]
             cand.sort(reverse=True)
             pending = [(sym, ref, a) for _, sym, ref, a in cand]
 
@@ -215,7 +286,7 @@ def run(s: Strategy, p: Panel, start: str | None = None, end: str | None = None,
 
     eq = pd.DataFrame(equity, columns=["date", "equity", "positions", "cash"]).set_index("date")
     return {"strategy": s.key, "trades": trades, "equity": eq, "tax_paid": tax_paid,
-            "regime": reg}
+            "regime": reg, "missed": missed}
 
 
 # ---------------------------------------------------------------- metrics

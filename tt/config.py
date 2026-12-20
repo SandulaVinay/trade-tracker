@@ -40,6 +40,16 @@ HISTORY_START = "2020-01-01"
 HISTORY_DAYS = int(os.environ.get("TT_HISTORY_DAYS", "0") or 0)   # 0 = full history from HISTORY_START
 SEED_DIR = ROOT / "seed"
 
+# Paper-trade record. When the app (or a free cloud server, whose disk is wiped on sleep or deploy) was not
+# running on a trading evening, the next start replays each missed session in order from NSE data, so no
+# day's call is skipped. A server with no scans at all rebuilds the record from TRACK_START.
+TRACK_START = os.environ.get("TT_TRACK_START", "2026-11-23")
+CATCHUP_MAX_SESSIONS = int(os.environ.get("TT_CATCHUP_SESSIONS", "60") or 60)
+# Free Render web services sleep after 15 idle minutes and lose their disk. When RENDER_EXTERNAL_URL is set,
+# the server pings its own /healthz every KEEPALIVE_MINUTES so it stays awake (TT_KEEPALIVE=0 turns this off).
+KEEPALIVE = os.environ.get("TT_KEEPALIVE", "1") != "0"
+KEEPALIVE_MINUTES = 10
+
 # Bhavcopy is normally published ~18:00 IST. Daily scan runs after this time.
 DAILY_SCAN_HOUR_IST = 18
 DAILY_SCAN_MINUTE_IST = 45
@@ -109,6 +119,12 @@ TIME_EXIT_DAYS = 45              # calendar-ish: trading days
 REVIEW_DAYS = 15
 T1_BOOK_FRACTION = 1 / 3
 AVERAGE_MAX_TRANCHES = 1
+
+# ---------------------------------------------------------------- live check (market hours)
+# "nse" = NSE quote API (best effort; NSE may refuse it), "off" = typed prices only.
+LIVE_PROVIDER = os.environ.get("TT_LIVE_PROVIDER", "nse").lower()
+LIVE_QUOTE_TTL_S = 20            # reuse a quote for this many seconds
+LIVE_STALE_S = 300               # warn when the exchange timestamp is older than this
 
 # ---------------------------------------------------------------- costs & tax (FY 2026-27)
 COST_STT = 0.001                 # each side, delivery

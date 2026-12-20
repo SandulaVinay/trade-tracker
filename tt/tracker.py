@@ -33,7 +33,9 @@ def create_call(plan: dict, signal_date: str, mode: str = "paper") -> int | None
                          "planned", mode, json.dumps(plan, default=str), plan["stop"], signal_date, ""))
         cid = cur.lastrowid
     event(cid, signal_date, "plan", f"New plan: buy zone Rs {plan['buy_zone'][0]}-{plan['buy_zone'][1]}, "
-                                    f"stop Rs {plan['stop']}, T1 Rs {plan['target1']}, T2 Rs {plan['target2']}.")
+                                    f"stop Rs {plan['stop']}, T1 Rs {plan['target1']}, T2 Rs {plan['target2']}."
+          + (f" Caught up on {store.now_ist():%d %b %Y} from saved NSE data (the app was not running that evening)."
+             if plan.get("replayed") else ""))
     return cid
 
 
@@ -99,12 +101,14 @@ def _cause(p, reg, sym: str, i: int, entry_i: int) -> str:
     return f"stock-specific (stock {s_ret:.1%}, industry {sec_ret:.1%}, Nifty 500 {m_ret:.1%})"
 
 
-def update_all(red_flag_check: bool = True) -> dict:
+def update_all(red_flag_check: bool = True, as_of: str | None = None) -> dict:
+    """Walk every planned/open call through the sessions it has not seen yet, up to `as_of` (default: the
+    latest loaded session). Catching up a missed day calls this with that day before replaying its scan."""
     calls = store.q("SELECT * FROM calls WHERE status IN ('planned','open')")
     if not calls:
         return {"updated": 0}
     start = (date.fromisoformat(min(c["signal_date"] for c in calls)) - timedelta(days=420)).isoformat()
-    p = load_panel(start=start)
+    p = load_panel(start=start, end=as_of)
     compute_indicators(p)
     reg = regime_series(p)
     dates = [str(x.date()) for x in p.dates]
@@ -113,6 +117,9 @@ def update_all(red_flag_check: bool = True) -> dict:
         sym = call["symbol"]
         if sym not in p.close.columns:
             continue
+        seen = call["last_date"] or call["signal_date"]
+        if seen > dates[-1] or (as_of and seen >= dates[-1]):
+            continue  # already walked up to or past this session: never move a call back in time
         plan = json.loads(call["plan"])
         if tradeplan.fix_exit_text(plan):
             _upd(call["id"], plan=json.dumps(plan, default=str))

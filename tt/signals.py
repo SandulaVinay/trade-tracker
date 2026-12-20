@@ -8,7 +8,7 @@ from datetime import date, datetime, time, timedelta
 import numpy as np
 import pandas as pd
 
-from . import data_sync, news, store, tradeplan
+from . import data_sync, explain, news, store, tradeplan
 from .confidence import Fact, two_date_check
 from .config import (DEFAULT_CAPITAL, MAX_NEW_ENTRIES_PER_MONTH, MAX_OPEN_POSITIONS, MAX_SECTOR_POSITIONS,
                      REGIME_PARTIAL_SIZE)
@@ -152,17 +152,22 @@ def cross_check_price(xc, sym: str, close: float, d: str) -> tuple[dict | None, 
 # ---------------------------------------------------------------- scan
 def _row(p, sym: str, i: int = -1) -> dict:
     out = {"close": float(p.close[sym].iloc[i]), "raw_close": float(p.raw_close[sym].iloc[i])}
-    for k in ("atr", "sma20", "sma50", "sma200", "hi252", "hi252_prev", "lo20", "rsi14", "vol_ratio",
-              "deliv_ratio", "mom_score", "ret63", "ret21", "sector_rank", "med_turnover"):
+    for k in ("atr", "sma20", "sma50", "sma200", "hi252", "hi252_prev", "lo20", "rsi14", "rsi2", "vol_ratio",
+              "deliv_ratio", "mom_score", "ret63", "ret21", "sector_rank", "med_turnover", "rs63", "rs126"):
+        if k not in p.ind:
+            out[k] = None
+            continue
         v = p.ind[k][sym].iloc[i]
         out[k] = float(v) if pd.notna(v) else None
+    v = p.open[sym].iloc[i]
+    out["open"] = float(v) if pd.notna(v) else None
     v = p.deliv_per[sym].iloc[i]
     out["deliv_per"] = float(v) if pd.notna(v) else None
     # convert adjusted levels to today's raw price scale (identical unless a corporate action is pending)
     return out
 
 
-def market_facts(fr: dict, reg_row: pd.Series, d: str) -> list[dict]:
+def market_facts(fr: dict, reg_row: pd.Series, d: str, flows: bool = True) -> list[dict]:
     facts = []
     b, ix = fr.get("bhav") or {}, fr.get("index") or {}
     if b:
@@ -173,6 +178,8 @@ def market_facts(fr: dict, reg_row: pd.Series, d: str) -> list[dict]:
         facts.append(Fact("indices", "NSE index closes", f"Nifty 500 {reg_row['index']:.2f}, 200-DMA {reg_row['index_200dma']:.2f}",
                           ix["url"], ix["content_date"], ix["fetched_at"], ix["label_date"], tier=1,
                           date_check=two_date_check(ix["label_date"], ix["content_date"])).finalize().to_dict())
+    if not flows:  # NSE's FII/DII feed has only the latest day, so a replayed session leaves it out
+        return facts
     try:
         url, js = client.fii_dii()
         for r in js:
@@ -185,11 +192,36 @@ def market_facts(fr: dict, reg_row: pd.Series, d: str) -> list[dict]:
     return facts
 
 
-def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, create_call: bool = True) -> dict:
+def freshness_on(d: str) -> dict:
+    """Two-date-check status of the NSE files already loaded for one past session (no download)."""
+    row = store.q1("SELECT * FROM sync_log WHERE kind='bhav' AND date=?", (d,))
+    idx = store.q1("SELECT * FROM sync_log WHERE kind='index' AND date=?", (d,))
+    return {"expected": d, "latest": data_sync.latest_data_date(), "bhav": row, "index": idx,
+            "fresh": bool(row and row["status"] == "ok" and idx and idx["status"] == "ok")}
+
+
+def missed_sessions(upto: str) -> list[str]:
+    """Trading sessions from TRACK_START up to (not including) `upto` that have verified NSE files but no
+    completed scan, oldest first: evenings the app was not running, or every session on a fresh cloud
+    server whose disk was wiped. Capped at CATCHUP_MAX_SESSIONS, keeping the most recent."""
+    from .config import CATCHUP_MAX_SESSIONS, TRACK_START
+    rows = store.q("""SELECT b.date FROM sync_log b JOIN sync_log i ON i.kind='index' AND i.date=b.date AND i.status='ok'
+                      WHERE b.kind='bhav' AND b.status='ok' AND b.date >= ? AND b.date < ?
+                        AND b.date NOT IN (SELECT data_date FROM scans WHERE status IN ('pick','no_trade'))
+                      ORDER BY b.date""", (TRACK_START, upto))
+    return [r["date"] for r in rows][-CATCHUP_MAX_SESSIONS:]
+
+
+def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, create_call: bool = True,
+             as_of: str | None = None) -> dict:
+    """Daily scan for the latest session, or with `as_of` a replay of a past session that was missed
+    (the app was not running that evening). A replay sees only data up to that session."""
     run_at = store.now_ist()
     capital = capital or store.kv_get("capital") or DEFAULT_CAPITAL
-    fr = ensure_fresh()
+    fr = freshness_on(as_of) if as_of else ensure_fresh()
     result: dict = {"run_at": run_at.isoformat(), "freshness": fr, "capital": capital}
+    if as_of:
+        result["replayed"] = True
     if not fr["fresh"]:
         result.update(status="stale", message=f"No pick today: NSE data for {fr['expected']} is not available or "
                                               f"failed the two-date check (latest verified: {fr['latest']}).")
@@ -197,7 +229,7 @@ def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, c
         return result
     d = fr["expected"]
     start = (date.fromisoformat(d) - timedelta(days=560)).isoformat()
-    p = load_panel(start=start)
+    p = load_panel(start=start, end=d)
     if str(p.dates[-1].date()) != d:
         result.update(status="stale", message=f"Panel last date {p.dates[-1].date()} != expected {d}.")
         _save(d, result)
@@ -211,7 +243,7 @@ def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, c
                         "breadth": float(rr["breadth"]), "size_mult": size_mult, "date": d,
                         "history": [{"date": str(k.date()), "breadth": round(float(v["breadth"]), 4), "state": v["state"],
                                      "index": float(v["index"])} for k, v in reg.iloc[-120:].iterrows()]}
-    result["market_facts"] = market_facts(fr, rr, d)
+    result["market_facts"] = market_facts(fr, rr, d, flows=not as_of)
 
     key, m = active_strategy()
     strat = BY_KEY[key]
@@ -253,7 +285,7 @@ def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, c
         xc = cross_check_source(today)
         for sym in cands[:deep_checks]:
             xfact, xerr = cross_check_price(xc, sym, float(p.raw_close[sym].iloc[-1]), d)
-            chk = news.company_check(sym, p.names[sym], today, deep=True)
+            chk = news.company_check(sym, p.names[sym], today, deep=True, replay=bool(as_of))
             if xerr:
                 chk["block_reasons"].append(xerr)
                 chk["blocked"] = True
@@ -325,12 +357,30 @@ def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, c
         plan["company_facts"] = chk["facts"]
         plan["surveillance_urls"] = chk["surveillance_urls"]
         plan["chart"] = [{"date": str(x.date()), "close": round(float(v), 2)} for x, v in p.raw_close[sym].iloc[-180:].dropna().items()]
-        plan["why"] = _why(sym, row, strat, rr)
+        ranked = [x for _, x in all_sigs.get(key, [])]
+        why_not = {c["symbol"]: "; ".join(c["block_reasons"][:1]) or "failed a company check"
+                   for c in checked if c["blocked"]}
+        skipped = []
+        for x in ranked[:ranked.index(sym)] if sym in ranked else []:
+            if x in held:
+                skipped.append(f"{x} (already held)")
+            elif x in why_not:
+                skipped.append(f"{x} ({why_not[x]})")
+        plan["explain"] = explain.build(strat, row, p.names[sym], p.industry[sym], result["regime"], caps,
+                                        plan["company"], stats, rank=ranked.index(sym) + 1 if sym in ranked else None,
+                                        n_signals=len(ranked), skipped=skipped, blocked=chk["block_reasons"],
+                                        history=explain.stock_history(strat, p, sym, end=d))
+        plan["why"] = plan["explain"]["reasons"]
+        if as_of:
+            plan["replayed"] = True
         result.update(status="pick", pick=plan,
                       message=f"Pick for next session: {p.names[sym]} ({sym}) via {strat.name}.")
         if create_call:
             from . import tracker
             tracker.create_call(plan, d)
+    if as_of:
+        result["message"] += (f" (Caught up on {run_at:%d %b %Y}: the app was not running that evening, so this "
+                              f"session was replayed from saved NSE data.)")
     _save(d, result)
     return result
 
@@ -356,20 +406,6 @@ def portfolio_caps(d: str, industry: pd.Series) -> dict:
     return {"open_or_planned": len(active), "max_open": MAX_OPEN_POSITIONS,
             "entries_this_month": filled + waiting, "max_entries_per_month": MAX_NEW_ENTRIES_PER_MONTH,
             "sector_counts": sector_counts, "max_per_sector": MAX_SECTOR_POSITIONS, "full_reason": reason}
-
-
-def _why(sym, row, strat, rr) -> list[str]:
-    out = [f"Signal: {strat.name} ({strat.key}) fired on the {rr.name.date()} close."]
-    if row.get("hi252_prev"):
-        out.append(f"Close Rs {row['close']:.2f} vs prior 52-week high Rs {row['hi252_prev']:.2f}.")
-    if row.get("vol_ratio"):
-        out.append(f"Volume {row['vol_ratio']:.1f}x its 20-day average.")
-    if row.get("deliv_per") is not None and row.get("deliv_ratio"):
-        out.append(f"Delivery {row['deliv_per']:.1f}% ({row['deliv_ratio']:.2f}x its 20-day average).")
-    out.append(f"Above 50-DMA Rs {row['sma50']:.2f} and 200-DMA Rs {row['sma200']:.2f}.")
-    if row.get("sector_rank") is not None:
-        out.append(f"Industry strength percentile {row['sector_rank']:.0%} (3-month return vs other industries).")
-    return out
 
 
 def _save(d: str, result: dict) -> None:

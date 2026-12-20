@@ -177,7 +177,7 @@ def _event_kinds(cid: int) -> list[str]:
 
 
 # ---------------------------------------------------------------- fixtures
-def _fake_company_check(symbol, company, today, deep=True):
+def _fake_company_check(symbol, company, today, deep=True, replay=False):
     return {"symbol": symbol, "blocked": False, "block_reasons": [], "warnings": [], "positives": [],
             "results": {}, "shareholding": {}, "facts": [], "surveillance_urls": {}, "results_event": None}
 
@@ -219,11 +219,11 @@ def offline():
                                                         "ban": [], "urls": {}})
         mp.setattr(news, "results_calendar", lambda: {})
         mp.setattr(news, "press_headlines", lambda company, symbol, today: [])
-        mp.setattr(news, "latest_results", lambda symbol: {})
+        mp.setattr(news, "latest_results", lambda symbol, as_of=None: {})
         mp.setattr(news, "shareholding", lambda symbol: {})
         mp.setattr(signals, "holidays", lambda: set(HOLIDAYS))
         mp.setattr(signals, "fo_context", lambda symbols, d: {})
-        mp.setattr(signals, "market_facts", lambda fr, reg_row, d: [])
+        mp.setattr(signals, "market_facts", lambda fr, reg_row, d, flows=True: [])
         mp.setattr(llm, "enabled", lambda: False)
         mp.setattr(store, "now_ist", lambda: FROZEN_NOW)
         _seed()
@@ -256,6 +256,19 @@ def test_daily_scan_on_synthetic_data(offline, api):
     assert pick["expiry"]["next_monthly"] == "2026-11-23"   # last Tuesday 24 Nov is a holiday
     assert sc["checked"] == [{"symbol": "EEE", "name": "Epsilon Pharma Ltd", "blocked": False, "block_reasons": [],
                               "warnings": []}]
+    # the pick explains itself: strategy, reasons, and every buy condition with its value
+    ex = pick["explain"]
+    assert ex["strategy"]["key"] == "S2" and ex["strategy"]["how"] and ex["strategy"]["summary"]
+    assert ex["reasons"] == pick["why"] and any("52-week high" in w for w in ex["reasons"])
+    assert ex["total"] == len(ex["conditions"]) >= 12 and ex["met"] >= ex["total"] - 1
+    assert not [c for c in ex["conditions"] if c["ok"] is False], ex["conditions"]   # a pick never fails a rule
+    groups = {c["group"] for c in ex["conditions"]}
+    assert groups == {"Liquid stock in an uptrend", "Buy signal: 52-week-high breakout", "Market and portfolio",
+                      "Company checks"}
+    assert all(c["value"] not in (None, "") for c in ex["conditions"])
+    h = ex["history"]   # the pick's own record under this strategy, replayed on the saved history
+    assert h["symbol"] == "EEE" and h["strategy"] == "S2" and h["trades"] == h["wins"] + h["losses"]
+    assert h["until"] == END.isoformat() and any(w.startswith("Past record on") for w in ex["reasons"])
     r = api.get("/api/today").json()
     assert r["status"] == "pick" and r["pick"]["symbol"] == "EEE"
     scans = api.get("/api/scans").json()
@@ -606,6 +619,34 @@ def test_live_trade_books_targets_and_trails(api):
     assert act(action="sell", price=t2 + 3, date=_last_session()).json()["status"] == "closed"
 
 
+def test_live_check_endpoints_and_chat(api, monkeypatch):
+    from tt import live
+    monkeypatch.setattr(live, "market_state", lambda now=None: "open")
+    plan = make_plan("BBB", atr=5.0)
+    cid = tracker.create_call(plan, _last_session())
+    lo, hi = plan["buy_zone"]
+    try:
+        d = api.get("/api/live/BBB", params={"price": hi - 1}).json()
+        assert d["action"] == "BUY" and d["call_id"] == cid and d["price_source"] == "typed" and d["qty"] > 0
+        assert api.get("/api/live/bbb", params={"price": hi + 1}).json()["action"] == "WAIT"
+        assert api.get("/api/live/BBB", params={"price": plan["stop"] - 1}).json()["action"] == "SKIP"
+        assert api.get("/api/live/BBB", params={"price": 0}).status_code == 400
+        # no network in tests: the live quote is refused, so the user is asked to type the price
+        d = api.get("/api/live/BBB").json()
+        assert d["action"] == "NOPRICE" and "Type the price" in d["detail"]
+        assert api.get("/api/live/ZZZZ", params={"price": 10}).json()["action"] == "NONE"
+        res = api.get("/api/live").json()
+        assert res["market"] == "open" and "BBB" in [x["symbol"] for x in res["items"]]
+        out = _chat(api, f"BBB {hi - 1}")["text"]
+        assert out.startswith("Buy ") and "price you typed" in out
+        # market closed and no live quote: plan the next open from the last close
+        monkeypatch.setattr(live, "market_state", lambda now=None: "closed")
+        d = api.get("/api/live/BBB").json()
+        assert d["action"] == "PLAN" and d["price_source"] == "close" and "at the open" in d["title"]
+    finally:
+        tracker.manual(cid, "cancel", None)
+
+
 def test_cause_analysis_red_flag_and_average_chat(api, monkeypatch):
     plan = make_plan("DDD", atr=5.0)
     cid = tracker.create_call(plan, _last_session())
@@ -657,3 +698,63 @@ def test_pdf_generation_and_download(offline, api):
     r = api.post(f"/api/pdf/call/{cid}")
     assert r.status_code == 200 and (config.REPORTS_DIR / r.json()["pdf"]).exists()
     assert api.post("/api/pdf/call/999999").status_code == 404
+
+
+# ---------------------------------------------------------------- catch-up of missed sessions
+def _drop_scans_after(scan_id: int):
+    with store.tx() as cx:
+        cx.execute("DELETE FROM scans WHERE id > ?", (scan_id,))
+
+
+def test_replayed_scan_sees_only_data_up_to_that_session(offline):
+    first = store.q1("SELECT MAX(id) n FROM scans")["n"]
+    try:
+        before = _sessions_ending(END, 2)[0].isoformat()
+        sc = signals.run_scan(create_call=False, as_of=before)
+        assert sc["replayed"] is True and sc["regime"]["date"] == before
+        assert (sc.get("pick") or {}).get("symbol") != "EEE"   # EEE broke out on END, one session later
+        assert "Caught up" in sc["message"]
+        again = signals.run_scan(create_call=False, as_of=END.isoformat())
+        live = offline["scan"]["pick"]
+        assert again["status"] == "pick" and again["pick"]["symbol"] == "EEE" and again["pick"]["replayed"] is True
+        for k in ("buy_zone", "no_chase_above", "stop", "target1", "target2", "position"):
+            assert again["pick"][k] == live[k], k   # a replay gives the same plan as the live scan did
+    finally:
+        _drop_scans_after(first)
+
+
+def test_pipeline_catches_up_missed_sessions_in_order(monkeypatch):
+    from tt import app as appmod, corp_actions, data_sync
+    first = store.q1("SELECT MAX(id) n FROM scans")["n"]
+    cid = None
+    try:
+        d1, d2, d3 = add_session(), add_session(), add_session()   # the app was off for these evenings
+        monkeypatch.setattr(config, "TRACK_START", d1)
+        assert signals.missed_sessions(d3) == [d1, d2]           # d3 is today's session: the normal scan
+        now = datetime.fromisoformat(d3).replace(hour=19, tzinfo=config.IST)
+        monkeypatch.setattr(store, "now_ist", lambda: now)
+        monkeypatch.setattr(data_sync, "sync_range", lambda a, b, **k: {"ok": 0})
+        monkeypatch.setattr(corp_actions, "sync_all", lambda **k: {})
+        appmod.daily_pipeline()
+        rows = store.q("SELECT data_date, status, result FROM scans WHERE id > ? ORDER BY id", (first,))
+        assert [r["data_date"] for r in rows] == [d1, d2, d3]
+        assert [bool(store.loads(r["result"]).get("replayed")) for r in rows] == [True, True, False]
+        assert all(r["status"] in ("pick", "no_trade") for r in rows)
+        assert signals.missed_sessions(d3) == []                 # a second run replays nothing
+
+        # a hole before later scans is caught up too, without rewinding calls already walked past it
+        with store.tx() as cx:
+            cx.execute("DELETE FROM scans WHERE id > ? AND data_date = ?", (first, d1))
+        assert signals.missed_sessions(d3) == [d1]
+        cid = tracker.create_call(make_plan("AAA", atr=2.0), d2)
+        tracker.update_all(red_flag_check=False)                 # walked to d3
+        active = "SELECT id, last_date, status, qty_open FROM calls WHERE status IN ('open','planned') ORDER BY id"
+        before = store.q(active)
+        assert any(r["last_date"] == d3 for r in before), before   # something to protect
+        tracker.update_all(red_flag_check=False, as_of=d1)
+        assert store.q(active) == before
+    finally:
+        _drop_scans_after(first)
+        with store.tx() as cx:   # leave no extra open call for later tests
+            cx.execute("DELETE FROM call_events WHERE call_id IN (SELECT id FROM calls WHERE id = ?)", (cid,))
+            cx.execute("DELETE FROM calls WHERE id = ?", (cid,))

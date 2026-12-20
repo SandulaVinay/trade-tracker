@@ -38,7 +38,9 @@ python -m tt.data_sync
 
 Then open **Strategy Lab → Run backtests**. The app picks the robust winner and uses it for the daily scans.
 
-While the app runs, the daily scan starts by itself after **18:45 IST** on NSE trading days. **Sync + scan now** runs it any time.
+While the app runs, the daily scan starts by itself after **18:45 IST** on NSE trading days. **Update now** runs it any time.
+
+**Missed evenings are caught up.** If the app was not running on a trading evening, the next start replays every missed session since `TT_TRACK_START` (23 Nov 2026), oldest first. Each replay sees only the NSE data up to that session, so it picks the same stock the live scan would have picked. Paper fills, stops and targets then follow the real prices. Replayed plans say "Caught up on …" in their history. Two inputs can differ from a live scan: NSE keeps no history of the ASM/GSM lists or FII/DII flows, so a replay uses today's ASM/GSM lists and leaves the flows out.
 
 The local copy keeps everything in `data/` (SQLite, price cache, PDFs), so your paper-trade record survives restarts. Use the local copy for a lasting track record.
 
@@ -66,16 +68,17 @@ The live copy is a regular **free Web Service**. Render's *Blueprint* flow asks 
 **On first start** the server:
 - downloads about 18 months of NSE history (enough for the daily scan), about 11 minutes;
 - loads backtest results from `seed/backtests.json` (produced on full local history);
-- runs the scan.
+- rebuilds the paper-trade record by replaying every session since `TT_TRACK_START` (up to 60 sessions), then runs today's scan.
+
+**Keep-awake.** Render sets `RENDER_EXTERNAL_URL`, and the server then pings its own `/healthz` every 10 minutes, so it does not sleep. Pages open at once and the 18:45 scan runs every evening. `TT_KEEPALIVE=0` turns this off.
 
 **NSE access from Render works.** On 24 Nov 2026 all 760 history files and the corporate-actions API for 501 stocks downloaded with 0 errors. After logging in, `/api/nse-check` re-tests it.
 
 **Free-tier limits:**
-- The service sleeps after about 15 minutes without visits, and the next visit takes up to a minute to wake it.
-- The disk is wiped on every sleep, restart or deploy. History is re-downloaded on wake, and **paper-trade records on the live copy are lost**.
-- The 18:45 IST scan only runs if the service is awake at that time.
+- **750 free instance hours per month, shared by every free service in the Render account.** Staying awake all month uses up to 744 of them. If another free service in the account (such as `ttd-1`) also runs for more than about 6 hours, Render suspends the free services until the next month.
+- The disk is still wiped on every restart or deploy. The server then re-downloads history (about 11 minutes) and replays the paper calls from NSE data. Anything entered by hand on the live copy is lost: "I bought it", "I sold", averaging, watchlist, capital and chat.
 - Full backtests need full history, so the server refuses to run them. Run them locally, then re-export the seed (see `HANDOFF.md`).
-- For persistence, use a paid instance with a disk and point `TT_DATA_DIR` at it.
+- For a record that survives deploys, use a paid instance with a disk and point `TT_DATA_DIR` at it.
 
 ## Screens
 
@@ -83,12 +86,33 @@ On a phone the five sections sit in a bottom bar; on a computer they are tabs un
 
 | Screen | What it does |
 |---|---|
-| Today | Market health in one line, a **What to do** list, and the **trade ticket** for a new pick. The ticket shows the buy price, stop-loss, both targets, share count, the most you can lose, four steps for placing the order, and the checks the stock passed. It has **Copy order details**, **I bought it** and **Skip this trade** buttons. Below it, each open trade shows a price ladder (stop → buy → targets, with today's price), P&L and its next step |
+| Today | Market health in one line, a **What to do** list, and the **trade ticket** for a new pick. The ticket shows the buy price, stop-loss, both targets, share count, the most you can lose, four steps for placing the order, and the checks the stock passed. It explains the pick: **Why this stock** (trend, the dip or breakout that triggered it, how it ranked against the other signals, and the strategy's tested record), **Strategy** (what it does, with the full rules folded away), **Past trades in this stock** (every earlier buy signal this stock gave under the same strategy since 2021, or since it had 200 sessions of history, traded with the same entry, stop, targets and exits, one position at a time: times bought, how many won and lost with the average gain and loss, best, worst, and the last 5 trades), and **Buy conditions**: every rule it passed, with the actual value, grouped as liquid uptrend, buy signal, market and portfolio, and company checks. Stock checks on the Stocks screen show the same conditions, so you can see which rules a stock misses. The chat's `today` answer and the PDF carry the same explanation. It has **Copy order details**, **I bought it** and **Skip this trade** buttons. In market hours a **Live check** card on top says, for the pick and each trade, *buy now*, *wait*, *skip*, *book profit*, *sell* or *hold* (see Live check below). Below the ticket, each open trade shows a price ladder (stop → buy → targets, with today's price), P&L and its next step |
 | My trades | Every pick and what happened to it, with win/loss counts, P&L and a date filter. Tap a trade for its history and to log a sale, an add, or that you hold it with real money |
 | Stocks | Check any NSE stock against the rules (buy / wait / avoid, with levels), your watchlist, stocks close to a buy signal, and stocks near a 52-week high |
 | Results | Paper record against the 30-trade goal, what the backtest says to expect, yearly return against the Nifty 500, and (folded away) the strategy comparison, **Run backtests** and every backtest trade |
-| Ask | Chat: `analyse TCS`, `pdf today`, `holdings`, `bought 12 at 1450`, `/` for commands |
+| Ask | Chat: `analyse TCS`, `pdf today`, `holdings`, `bought 12 at 1450`, `ABDL now`, `ABDL 812`, `live`, `/` for commands |
 | Data & sources | Linked from the NSE date in the header and the footer: sync log, rejected files and source tiers |
+
+## Live check (market hours)
+
+The live check answers "should I buy now?" once the market is open. It can't predict where the price goes next. It applies the plan's fixed rules to the current price, so the decision doesn't depend on nerves.
+
+| Situation | Answer |
+|---|---|
+| Before 9:15 (or market closed), not bought | **At the open:** buy at the open if it opens at or below the no-chase price; if it opens higher, place a limit buy at the top of the buy zone |
+| Not bought, price at or below the top of the buy zone and above the stop | **Buy now**, with the share count recalculated at this price so the risk stays at 0.75% of capital |
+| Not bought, price above the top of the buy zone | **Wait**: keep the limit buy at the top of the buy zone; don't raise it |
+| Not bought, price at or below the stop, or the day's low touched it | **Skip**: the setup failed before you bought |
+| Bought, price at or below the stop | **Sell** |
+| Bought, price at or above an unbooked target | **Book profit**: sell a third (Target 1: then move the stop to your buy price) |
+| Bought, otherwise | **Hold** |
+
+Where it appears:
+- **Today screen:** a card for today's pick and every open or planned trade. It refreshes every 30 seconds while the market is open and the page is visible. Each row has a box for the price you see in your broker app.
+- **Chat:** `ABDL now` (live price), `ABDL 812` or `should I buy ABDL at 812` (your price), `live` (everything).
+- **Alerts:** **Turn on alerts** shows a browser notification when a row changes to buy, book profit, sell or skip. Alerts only work while the page is open.
+
+**Price source.** The live price comes from NSE's quote API, best effort. On 14 Dec 2026 NSE refused it from the local machine (HTTP 403), so the live price may be missing. After a refusal the app waits 5 minutes before asking NSE again, and the card asks you to type the price instead. A typed price always works. When the market is closed, the card uses the last NSE close. `TT_LIVE_PROVIDER=off` turns NSE quotes off. A broker market-data feed (Angel One, Upstox, Dhan and others) would be more reliable; it is not built yet.
 
 ## Trust rules
 
@@ -161,6 +185,21 @@ Among the qualifiers, the app picks the one with the best **worst-period** retur
 
 **The quality check is live only.** It is not part of the backtest: NSE offers no point-in-time history of quarterly results for 500 stocks back to 2020. Debt is not checked, because quarterly filings carry no balance sheet.
 
+**Entry rules: don't wait for a dip.** `scripts/entry_study.py` replays S3 with different ways of buying on the day after the signal, using each day's open, high and low (`backtest.run(..., entry=..., entry_k=...)`). Limit orders below the price fill on the stocks that keep falling and miss the ones that bounce straight back:
+
+| S3 entry rule (2021–2026) | Trades | Missed | Win rate | CAGR | 2024–now | Max drawdown |
+|---|---|---|---|---|---|---|
+| Buy at the open (the tested rule) | 291 | 0 | 53% | 7.5% | 3.9% | −22% |
+| Limit at the top of the buy zone (close + 0.25 ATR) | 290 | 1 | 53% | 6.8% | 4.1% | −26% |
+| Limit at the signal close | 301 | 63 | 53% | 7.7% | 4.8% | −23% |
+| Limit 0.25 ATR below the close | 298 | 266 | 47% | 8.0% | 5.9% | −20% |
+| Limit 0.5 ATR below the close | 306 | 725 | 43% | 8.0% | 0.8% | −19% |
+| Limit 1 ATR below the close | 297 | 3,182 | 35% | 6.9% | −1.7% | −15% |
+| Wait for a dip of 0.5 ATR after the open | 290 | 553 | 44% | 7.9% | 0.8% | −14% |
+| Wait for a dip of 1 ATR after the open | 282 | 2,683 | 33% | 3.1% | 0.8% | −16% |
+
+"Missed" counts signals whose limit never filled (a missed slot is often refilled by the next signal, so trade counts stay similar). No dip rule beat buying at the open in both periods and under the ±20% stop test, so the live check says buy when the price is inside the buy zone, and doesn't wait for lower. Intraday fills are checked against the stop on the same day, and targets count from the next session. These are daily bars: rules like "wait 15 minutes after the open" can't be tested.
+
 **No rule set beat simply holding the Nifty 500** over 2021–2026 after costs and tax. That matches the research plan: keep most money in an index core and run this as a small, rule-based satellite. The app shows this comparison in the Strategy Lab.
 
 ## Configuration
@@ -180,6 +219,10 @@ Environment variables:
 | `TT_HISTORY_DAYS` | Keep only this many days of history (cloud); `0` means full history from 2020 |
 | `PORT`, `TT_HOST` | Server port and host (binds `0.0.0.0` when `PORT` is set) |
 | `TT_NO_SCHEDULER` | Turn off the background daily scan and the first-start download (used by tests) |
+| `TT_TRACK_START` | First session of the paper-trade record; missed sessions from here on are replayed (default `2026-11-23`) |
+| `TT_CATCHUP_SESSIONS` | Most sessions replayed in one catch-up (default 60) |
+| `TT_LIVE_PROVIDER` | Live price source for the live check: `nse` (default, best effort) or `off` (typed prices only) |
+| `TT_KEEPALIVE` | `0` stops the Render server pinging itself to stay awake (default on when `RENDER_EXTERNAL_URL` is set) |
 | `TT_LLM_PROVIDER`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `TT_OLLAMA_URL`, `TT_OLLAMA_MODEL` | Optional AI |
 
 ## Project layout
@@ -191,6 +234,7 @@ web/        single-page frontend (vanilla JS, no build step)
 tests/      test_core.py (calculations) + test_api.py (offline end-to-end API/tracker)
 seed/       backtests.json: backtest results from full local history, loaded on fresh servers
 scripts/    export_seed.py: re-export seed/backtests.json after running backtests locally
+            entry_study.py: compare entry rules (buy at the open vs limit orders vs dips)
 render.yaml documented Render settings
 HANDOFF.md  project status, decisions, open items and next steps
 ```
@@ -210,4 +254,4 @@ HANDOFF.md  project status, decisions, open items and next steps
 python -m pytest -q
 ```
 
-57 tests: core calculations (charges, tax, trade-plan levels, expiry, confidence, corporate actions, price cross-check, password gate, synthetic backtest, relative strength, quality check, portfolio caps, live-trade target booking, averaging guard) and offline end-to-end API and tracker flows. The tests never touch the network or the real database.
+73 tests: core calculations (charges, tax, trade-plan levels, expiry, confidence, corporate actions, price cross-check, password gate, synthetic backtest, relative strength, quality check, portfolio caps, live-trade target booking, averaging guard, live check, entry rules, pick explanation, per-stock record) and offline end-to-end API and tracker flows, including the catch-up of missed sessions. The tests never touch the network or the real database.

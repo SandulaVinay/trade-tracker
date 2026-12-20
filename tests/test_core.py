@@ -8,6 +8,7 @@ os.environ.setdefault("TT_DATA_DIR", tempfile.mkdtemp())
 
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+import json  # noqa: E402
 import pytest  # noqa: E402
 
 from tt import analysis, chat, costs, news, tradeplan, verdict  # noqa: E402
@@ -625,3 +626,243 @@ def test_plan_exit_text_matches_the_rules():
                      "Exit fully on: trailing-stop close, a verified red-flag NSE filing, or close below the 50-DMA."]}
     assert tradeplan.fix_exit_text(old) and old["if_up"][:2] == ["Sell 33% at Target 1", "Sell another 33% at Target 2"]
     assert old["if_up"][2:] == tradeplan.EXIT_LINES and not tradeplan.fix_exit_text(old)
+
+
+# ---------------------------------------------------------------- entry rules + live check
+def test_backtest_entry_rules():
+    from tt import backtest
+    from tt.strategies import BY_KEY
+    p = _synthetic_panel(n_sym=40)
+    compute_indicators(p)
+    s = BY_KEY["S3"]
+    base = backtest.run(s, p)
+    assert base["missed"] == 0
+    deep = backtest.run(s, p, entry="limit", entry_k=-3.0)        # limit far below: few fills
+    assert deep["missed"] > 0 and len(deep["trades"]) <= len(base["trades"])
+    dip = backtest.run(s, p, entry="dip", entry_k=0.5)
+    for res in (deep, dip):
+        for t in res["trades"]:
+            assert t["exit_date"] >= t["entry_date"]
+        assert (res["equity"]["equity"] > 0).all()
+
+
+def _live_plan(**kw):
+    plan = {"symbol": "ABDL", "name": "Allied Blenders", "buy_zone": [814.0, 824.0], "no_chase_above": 840.0,
+            "stop": 780.0, "target1": 890.0, "target2": 950.0, "signal_close": 819.0, "atr": 16.0,
+            "position": {"capital": 500_000, "size_mult": 1.0, "qty": 85}}
+    plan.update(kw)
+    return plan
+
+
+def _q(last, low=None, source="nse"):
+    from tt import live
+    return live.Quote(symbol="ABDL", last=last, low=low if low is not None else last, source=source,
+                      as_of="2026-12-14T10:15:00")
+
+
+def test_live_decide_planned():
+    from tt import live
+    plan = _live_plan()
+    buy = live.decide(plan, _q(812.0))                     # the user's example: under the 824 limit
+    assert buy["action"] == "BUY" and buy["qty"] > 0
+    assert buy["qty"] == min(int(500_000 * 0.0075 // (812 - 780)), int(50_000 // 812))
+    assert "Don't wait for a lower price" in buy["detail"]
+    assert live.decide(plan, _q(830.0))["action"] == "WAIT"
+    high = live.decide(plan, _q(845.0))
+    assert high["action"] == "WAIT" and "don't chase" in high["title"]
+    assert live.decide(plan, _q(779.0))["action"] == "SKIP"
+    assert live.decide(plan, _q(800.0, low=779.0))["action"] == "SKIP"   # touched the stop earlier today
+    pre = live.decide(plan, _q(830.0), state="pre-open")
+    assert pre["action"] == "PLAN" and "at the open" in pre["title"]
+
+
+def test_live_decide_open_position():
+    from tt import live
+    plan = _live_plan()
+    call = {"id": 7, "status": "open", "stop": 780.0, "t1_done": 0, "qty": 90, "qty_open": 90, "entry_price": 820.0}
+    assert live.decide(plan, _q(850.0), call)["action"] == "HOLD"
+    assert live.decide(plan, _q(779.0), call)["action"] == "SELL"
+    t1 = live.decide(plan, _q(891.0), call)
+    assert t1["action"] == "BOOK" and "Target 1" in t1["title"] and "30 shares" in t1["title"]
+    done = dict(call, t1_done=1, stop=820.0)
+    assert live.decide(plan, _q(900.0), done)["action"] == "HOLD"
+    assert live.decide(dict(plan, _t2_done=True), _q(960.0), done)["action"] == "HOLD"
+    assert live.decide(plan, _q(951.0), done)["action"] == "BOOK"
+
+
+def test_parse_nse_quote():
+    from tt import live
+    js = {"info": {"symbol": "ABDL"}, "metadata": {"lastUpdateTime": "14-Dec-2026 10:15:32"},
+          "priceInfo": {"lastPrice": 812.5, "open": 826, "previousClose": 819.0, "pChange": -0.79,
+                        "intraDayHighLow": {"min": 809.1, "max": 829.95, "value": 812.5}}}
+    q = live.parse_nse_quote("ABDL", js, "https://www.nseindia.com/api/quote-equity?symbol=ABDL")
+    assert (q.last, q.open, q.low, q.high, q.prev_close, q.source) == (812.5, 826.0, 809.1, 829.95, 819.0, "nse")
+    assert q.as_of == "2026-12-14T10:15:32"
+    with pytest.raises(live.LiveUnavailable):
+        live.parse_nse_quote("ABDL", {"priceInfo": {}})
+
+
+def test_live_market_state(monkeypatch):
+    from datetime import datetime
+    from tt import live, signals
+    monkeypatch.setattr(signals, "holidays", lambda: {date(2026, 12, 25)})
+    at = lambda *a: datetime(*a)  # noqa: E731
+    assert live.market_state(at(2026, 12, 14, 10, 0)) == "open"
+    assert live.market_state(at(2026, 12, 14, 9, 5)) == "pre-open"
+    assert live.market_state(at(2026, 12, 14, 15, 30)) == "closed"
+    assert live.market_state(at(2026, 12, 13, 11, 0)) == "closed"     # Sunday
+    assert live.market_state(at(2026, 12, 25, 11, 0)) == "closed"     # holiday
+
+
+def test_live_chat_routes(monkeypatch):
+    from tt import live
+    seen = []
+    monkeypatch.setattr(analysis, "resolve_symbol", lambda text: text.upper())
+    monkeypatch.setattr(live, "check", lambda sym, price=None: seen.append((sym, price)) or
+                        {"symbol": sym, "action": "BUY", "title": "Buy", "detail": "d", "price": price})
+    for msg, want in [("ABDL 812", ("ABDL", 812.0)), ("abdl at rs 812.5", ("ABDL", 812.5)),
+                      ("ABDL now", ("ABDL", None)), ("buy ABDL?", ("ABDL", None)),
+                      ("should i buy abdl at 812", ("ABDL", 812.0)), ("/ABDL ₹812", ("ABDL", 812.0))]:
+        out = chat._route(msg)
+        assert seen[-1] == want, msg
+        assert "not investment advice" in out["text"]
+    n = len(seen)
+    assert chat._route("bought 999 at 1450")["text"].startswith("Not done")   # trade logging still wins
+    assert len(seen) == n
+
+
+def test_live_quote_pauses_after_a_refusal(monkeypatch):
+    from tt import live, nse
+    calls = []
+    def refuse(url, retries=3, api=False):
+        calls.append(retries)
+        raise nse.requests.HTTPError("403 for quote")
+    monkeypatch.setattr(nse.client, "get", refuse)
+    monkeypatch.setattr(live, "LIVE_PROVIDER", "nse")
+    monkeypatch.setattr(live, "_fail", {"until": 0.0, "why": ""})
+    monkeypatch.setattr(live, "_cache", {})
+    for _ in range(3):
+        with pytest.raises(live.LiveUnavailable, match="403"):
+            live.quote("ABDL")
+    assert calls == [1]          # one attempt, no retries, then paused
+
+
+# ---------------------------------------------------------------- pick explanation
+def _explain_row(**kw):
+    row = {"close": 820.0, "raw_close": 820.0, "open": 812.0, "atr": 16.0, "sma20": 812.0, "sma50": 790.0,
+           "sma200": 700.0, "hi252": 880.0, "hi252_prev": 880.0, "rsi2": 6.5, "ret63": 0.12, "vol_ratio": 1.1,
+           "med_turnover": 45.0, "rs63": 0.05, "rs126": 0.08, "deliv_ratio": 1.0, "sector_rank": 0.5, "mom_score": 1.2}
+    row.update(kw)
+    return row
+
+
+def test_explain_pick_s3():
+    from tt import explain
+    from tt.strategies import BY_KEY
+    regime = {"state": "PARTIAL", "breadth": 0.49}
+    caps = {"open_or_planned": 3, "entries_this_month": 2, "sector_counts": {"Beverages": 1}}
+    company = {"results": {"pat_yoy": 0.18, "current": {"pat": 1.2e9}}}
+    ex = explain.build(BY_KEY["S3"], _explain_row(), "Allied Blenders", "Beverages", regime, caps, company,
+                       {"trades": 291, "win_rate": 0.533, "expectancy": 0.029, "cagr_after_cost_tax": 0.075},
+                       rank=2, n_signals=4, skipped=["XYZ (already held)"])
+    assert ex["met"] == ex["total"] and ex["total"] >= 15
+    rules = {c["rule"]: c for c in ex["conditions"]}
+    assert rules["RSI(2) below 10 (a short, sharp dip)"]["value"] == "6.5"
+    assert rules["Price within 1 ATR of the 20-day average (dip, not a breakdown)"]["value"].startswith("0.50 ATR")
+    assert rules["Market regime allows new trades (Nifty 500 trend and breadth)"]["value"] == "PARTIAL, breadth 49%; size 50%"
+    text = " ".join(ex["reasons"])
+    assert "RSI(2) is 6" in text and "ranked #2 by momentum of the 4" in text and "XYZ (already held)" in text
+    assert "53% of 291 trades" in text
+    st = ex["strategy"]
+    assert st["key"] == "S3" and "Pullback" in st["summary"] and any(h.startswith("Exit:") for h in st["how"])
+    assert st["tested"]["trades"] == 291
+
+
+def test_explain_shows_failed_and_unchecked_conditions():
+    from tt import explain
+    from tt.strategies import BY_KEY
+    ex = explain.build(BY_KEY["S3"], _explain_row(rsi2=35.0, close=860.0), "X", "IT", {"state": "ON", "breadth": 0.6},
+                       None, None, None)
+    rules = {c["rule"]: c for c in ex["conditions"]}
+    assert rules["RSI(2) below 10 (a short, sharp dip)"]["ok"] is False
+    assert rules["Price within 1 ATR of the 20-day average (dip, not a breakdown)"]["ok"] is False
+    assert [c["value"] for c in ex["conditions"] if c["group"] == "Company checks"] == ["not checked"]
+    assert not any(c["group"] == "Market and portfolio" and "open trades" in c["rule"] for c in ex["conditions"])
+    assert ex["met"] < ex["total"]
+    blocked = explain.conditions(BY_KEY["S3"], _explain_row(), {"state": "ON", "breadth": 0.6}, None, "IT",
+                                 {"results": {}}, ["Results board meeting on 2026-12-22 (within 3-day blackout)"])
+    rows = {c["rule"]: c for c in blocked}
+    assert rows["No results board meeting in the next 3 days"]["ok"] is False
+    assert rows["Not under NSE surveillance (ASM/GSM) or an F&O ban, no red-flag filing"]["ok"] is True
+
+
+def test_explain_in_chat_today(monkeypatch):
+    from tt import explain, signals
+    from tt.strategies import BY_KEY
+    plan = tradeplan.build("ABDL", "Allied Blenders", _explain_row(), {}, 500_000, 1.0, "S3", "Pullback in uptrend")
+    plan["data_date"] = "2026-12-18"
+    plan["explain"] = explain.build(BY_KEY["S3"], _explain_row(), "Allied Blenders", "Beverages",
+                                    {"state": "ON", "breadth": 0.6}, None, {"results": {}}, None)
+    plan["why"] = plan["explain"]["reasons"]
+    monkeypatch.setattr(signals, "latest_scan", lambda: {"status": "pick", "pick": plan})
+    text = chat._route("today")["text"]
+    assert "Strategy: Pullback in uptrend (S3)" in text and "Why this stock:" in text
+    assert "Buy conditions (" in text and "[ok] RSI(2) below 10" in text
+
+
+def test_stock_record_replays_one_stock():
+    from tt import backtest
+    from tt.strategies import BY_KEY
+    p = _synthetic_panel(n_sym=40)
+    compute_indicators(p)
+    s = BY_KEY["S3"]
+    pre = backtest.precompute(s, p)
+    sig = pre[0]
+    sym = sig.sum().idxmax()                       # the stock with the most buy signals
+    rec = backtest.stock_record(s, p, sym, start=str(p.dates[0].date()), pre=pre)
+    assert rec["symbol"] == sym and rec["trades"] == rec["wins"] + rec["losses"] > 0
+    assert rec["trades"] <= int(sig[sym].sum())    # one position at a time: never more trades than signals
+    alone = backtest.run(s, p, start=rec["since"], only=sym, pre=pre)["trades"]
+    assert alone and {t["symbol"] for t in alone} == {sym}
+    rets = [t["ret"] for t in alone]
+    assert rec["avg_ret"] == pytest.approx(sum(rets) / len(rets), abs=1e-4)
+    if rec["wins"]:
+        assert rec["avg_gain"] > 0 and rec["best"] >= rec["avg_gain"]
+    if rec["losses"]:
+        assert rec["avg_loss"] <= 0 and rec["worst"] <= rec["avg_loss"]
+    assert len(rec["recent"]) == min(5, rec["trades"])
+    assert rec["recent"][0]["exit_date"] >= rec["recent"][-1]["exit_date"]   # newest first
+    assert json.dumps(rec)                                                     # plain numbers only
+    # a symbol that never signalled has an empty record
+    quiet = sig.sum().idxmin()
+    if not sig[quiet].any():
+        assert backtest.stock_record(s, p, quiet, pre=pre)["trades"] == 0
+
+
+def test_history_line_wording():
+    from tt import explain
+    h = {"since": "2021-01-01", "until": "2026-12-18", "trades": 8, "wins": 4, "losses": 4, "avg_gain": 0.165,
+         "avg_loss": -0.094, "avg_ret": 0.035}
+    line = explain.history_line(h, "MCX")
+    assert line.startswith("Past record on MCX: since Jan 2021 this strategy bought it 8 times")
+    assert "4 won (avg +16.5%)" in line and "4 lost (avg -9.4%)" in line and "+3.5% per trade" in line
+    few = explain.history_line(dict(h, trades=2, wins=2, losses=0), "X")
+    assert "lost" not in few and "hint, not proof" in few
+    assert "no track record" in explain.history_line(dict(h, trades=0, wins=0, losses=0), "Y")
+    assert explain.history_line(None, "Z") is None
+
+
+def test_stock_history_prefers_the_longer_seed_record(monkeypatch):
+    from tt import backtest, explain
+    from tt.strategies import BY_KEY
+    short = {"symbol": "MCX", "strategy": "S3", "since": "2025-09-01", "until": "2026-12-18", "trades": 1,
+             "wins": 1, "losses": 0, "recent": []}
+    seed = {"since": "2021-01-01", "until": "2026-12-15", "trades": 8, "wins": 4, "losses": 4, "recent": []}
+    monkeypatch.setattr(backtest, "stock_record", lambda *a, **k: dict(short))
+    monkeypatch.setattr(explain, "_SEED", {"S3": {"MCX": seed}})
+    p = _synthetic_panel(n_sym=5)
+    h = explain.stock_history(BY_KEY["S3"], p, "MCX", end="2026-12-18")
+    assert h["source"] == "seed" and h["trades"] == 8
+    # a replay of a session before the seed was exported must not see the seed's later trades
+    h = explain.stock_history(BY_KEY["S3"], p, "MCX", end="2026-12-01")
+    assert h["source"] == "replay" and h["trades"] == 1
