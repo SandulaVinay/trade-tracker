@@ -220,6 +220,29 @@ const statusBadge = (s) => { const [w, c] = STATUS_WORDS[s] || [s, ""]; return `
 const modeBadge = (m) => (m === "live" ? `<span class="badge accent" title="You placed this trade with real money">Real money</span>`
   : `<span class="badge" title="Simulated with NSE prices; no real money">Paper</span>`);
 
+/** "What if you had taken it?" for a skipped pick, from the tracker's what-if (same rules as paper trades). */
+function whatIf(wi) {
+  wi = wi ? obj(wi) : { status: "pending" };
+  const d = (x) => fmtDate(x, { day: "numeric", month: "short" });
+  if (wi.status === "closed") {
+    return { short: `${srs(wi.pnl)} · ${spct(wi.ret)}`, tone: cls(wi.pnl), settled: true,
+      text: `If you had taken it: you would have ${wi.pnl > 0 ? "made" : "lost"} ${rs0(Math.abs(wi.pnl))} (${spct(wi.ret)}). Bought at ${rs(wi.entry)} on ${d(wi.entry_date)}, sold at ${rs(wi.exit_price)} on ${d(wi.exit_date)}: ${wi.reason}.` };
+  }
+  if (wi.status === "open") {
+    return { short: `${srs(wi.pnl)} · ${spct(wi.ret)}`, tone: cls(wi.pnl), settled: false,
+      text: `If you had taken it: bought at ${rs(wi.entry)} on ${d(wi.entry_date)}, it would still be open at ${rs(wi.last_price)} (${d(wi.until)}): ${srs(wi.pnl)} (${spct(wi.ret)}) so far. The app keeps following it until the plan would have sold.` };
+  }
+  if (wi.status === "not_filled") {
+    return { short: "Not bought", tone: "", settled: true,
+      text: "If you had taken it: it would not have been bought. The price never came into the buy zone below the no-chase price within 3 sessions, so skipping changed nothing." };
+  }
+  return { short: "Checking…", tone: "", settled: false,
+    text: wi.status === "waiting" ? "Still inside its 3-session buy window. The app checks after each NSE close whether the plan would have bought it."
+      : "The app works this out after the next NSE close." };
+}
+const SKIP_REASONS = ["Price went above my buy price", "Don't trust this stock or sector", "Not enough cash", "Market looks weak",
+  "Results or news coming", "Already hold enough", "Other"];
+
 /** Horizontal price ladder: stop (red) → buy (blue) → targets (green), with the current price as a dot. */
 function ladder(o) {
   const zone = arr(o.zone).filter(isNum).map(Number);
@@ -455,12 +478,22 @@ function bindPositionActions(el, rows) {
 function actionForm(kind, p) {
   if (kind === "skip") {
     showModal(`<h2 style="margin:0 0 6px">Skip ${esc(p.symbol)}?</h2>
-      <p class="muted">The plan is cancelled and won't be bought or tracked. This can't be undone.</p>
+      <p class="muted" style="margin:0 0 12px">Why are you skipping it? The app keeps following the plan by its rules, so you can
+        see later whether skipping saved you money or cost you a profit. You won't be asked to buy it again.</p>
+      <fieldset class="chips" aria-label="Reason"><legend class="small muted">Pick a reason</legend>
+        ${SKIP_REASONS.map((r, k) => `<label class="why-chip"><input type="radio" name="skipWhy" value="${esc(r)}"${k === 0 ? "" : ""}><span>${esc(r)}</span></label>`).join("")}</fieldset>
+      <label class="small muted" for="skipNote" style="display:block;margin:10px 0 4px">Add details (optional, needed for "Other")</label>
+      <textarea id="skipNote" rows="2" maxlength="250" placeholder="e.g. It opened at 836, above my limit"></textarea>
       <div class="actions"><button type="button" class="btn btn-primary" id="skipGo">Skip this trade</button>
       <button type="button" class="btn" id="skipNo">Keep it</button></div><div id="aMsg" class="small neg" role="status"></div>`);
     $("#skipNo").onclick = closeModal;
     $("#skipGo").onclick = async () => {
-      try { await post(`/api/calls/${p.id}/action`, { action: "cancel" }); closeModal(); toast(`${p.symbol} skipped`); runLoader(currentTab()); }
+      const pick = (document.querySelector('input[name="skipWhy"]:checked') || {}).value || "";
+      const note = $("#skipNote").value.trim();
+      if (!pick && !note) { $("#aMsg").textContent = "Pick a reason or write one."; return; }
+      if (pick === "Other" && !note) { $("#aMsg").textContent = "Write a few words about the reason."; $("#skipNote").focus(); return; }
+      const reason = pick && pick !== "Other" ? pick + (note ? ": " + note : "") : note;
+      try { await post(`/api/calls/${p.id}/action`, { action: "cancel", reason }); closeModal(); toast(`${p.symbol} skipped. The app will track how it would have done.`); runLoader(currentTab()); }
       catch (e) { $("#aMsg").textContent = e.message; }
     };
     return;
@@ -741,6 +774,9 @@ async function openCall(id) {
       ${open && c.mode !== "live" ? `<button type="button" class="btn btn-quiet" data-c="live" title="Stop simulating; you'll log real fills">I hold this for real</button>` : ""}
       <button type="button" class="btn btn-quiet" id="cPdf">Download PDF</button>
     </div>
+    ${c.status === "cancelled" && c.skip_reason ? (() => { const w = whatIf(c.whatif); return `<div class="banner ${w.tone === "pos" ? "warn" : w.tone === "neg" ? "good" : ""}" style="margin-top:14px"><div class="ico">?</div><div>
+      <b>You skipped it: ${esc(c.skip_reason)}</b><p>${esc(w.text)}</p>
+      ${w.tone ? `<p class="small">${w.tone === "pos" ? "Skipping cost you this profit." : "Skipping saved you this loss."}${w.settled ? "" : " Not final yet."}</p>` : ""}</div></div>`; })() : ""}
     <h3 style="margin-top:20px">History</h3>
     ${events.length ? `<ul class="timeline">${events.map((e) => `<li class="${evKind(e.kind)}"><div class="dt">${esc(fmtDate(e.date))}</div>${esc(rupee(e.message))}</li>`).join("")}</ul>` : `<p class="muted">No events yet.</p>`}
     <details class="more"><summary>Original trade plan</summary>${ticket(plan, { mode: "ref", verdict: { verdict: "INFO" } })}</details>`);
@@ -797,13 +833,19 @@ loaders.trades = async function () {
       <div class="kpi"><div class="l">Won / lost</div><div class="v"><span class="pos">${d.wins ?? 0}</span> / <span class="neg">${d.losses ?? 0}</span></div><div class="s">win rate ${d.accuracy == null ? "-" : pct(d.accuracy, 0)}</div></div>
       <div class="kpi"><div class="l">Profit / loss</div><div class="v ${cls(d.net_pnl)}">${srs(d.net_pnl)}</div><div class="s">booked ${srs(d.realized_pnl)} · open ${srs(d.unrealized_pnl)} before charges</div></div>
       <div class="kpi"><div class="l">Targets / stops hit</div><div class="v"><span class="pos">${d.target_hits ?? 0}</span> / <span class="neg">${d.stop_hits ?? 0}</span></div></div>
+      ${(() => { const sk = rows.filter((r) => r.status === "cancelled" && r.skip_reason); if (!sk.length) return "";
+        const w = sk.map((r) => obj(r.whatif)).filter((x) => ["closed", "open"].includes(x.status));
+        const tot = w.reduce((a, x) => a + (x.pnl || 0), 0);
+        return `<div class="kpi"><div class="l">Skipped by you</div><div class="v">${sk.length}</div><div class="s">${w.length ? `if taken: <span class="${cls(tot)}">${srs(tot)}</span>` : "results after the next close"}</div></div>`; })()}
     </div>
     ${rows.length ? `<div class="tablewrap"><table><thead><tr><th>Stock</th><th>Status</th><th>Picked</th><th class="n">Bought at</th><th class="n">Shares</th><th class="n">Result</th><th>Note</th></tr></thead><tbody>
       ${rows.map((r) => `<tr class="click" data-call="${esc(r.id)}" tabindex="0"><td class="cell-sym"><b>${esc(r.symbol)}</b><span>#${esc(r.id)}</span></td>
         <td>${statusBadge(r.status)}</td><td>${esc(fmtDate(r.signal_date, { day: "numeric", month: "short" }))}</td>
         <td class="n">${rs(r.entry_price)}</td><td class="n">${esc(r.qty ?? "-")}</td>
-        <td class="n ${cls(r.ret)}">${isNum(r.pnl) ? srs(r.pnl) + "<br>" : ""}<span class="small">${isNum(r.ret) ? spct(r.ret) : "-"}</span></td>
-        <td class="small muted">${esc(r.exit_reason || (r.status === "open" ? "Now " + rs(r.last_price) : ""))}</td></tr>`).join("")}</tbody></table></div>`
+        ${r.status === "cancelled" && r.skip_reason ? (() => { const w = whatIf(r.whatif); return `<td class="n"><span class="small muted">if taken</span><br><span class="${w.tone}">${esc(w.short)}</span></td>
+        <td class="small muted">${esc(r.skip_reason ? "Skipped: " + r.skip_reason : "Skipped")}</td></tr>`; })()
+        : `<td class="n ${cls(r.ret)}">${isNum(r.pnl) ? srs(r.pnl) + "<br>" : ""}<span class="small">${isNum(r.ret) ? spct(r.ret) : "-"}</span></td>
+        <td class="small muted">${esc(r.exit_reason || (r.status === "open" ? "Now " + rs(r.last_price) : ""))}</td></tr>`}`).join("")}</tbody></table></div>`
       : `<div class="card empty"><b>No trades in this range</b>Picks from the daily scan appear here.</div>`}`;
   $$("[data-range]", el).forEach((b) => (b.onclick = () => {
     const today = istToday(), k = b.dataset.range;
@@ -872,10 +914,34 @@ loaders.stocks = async function () {
 };
 
 // ------------------------------------------------------------------ RESULTS
+/** Results: your skipped trades, and whether skipping helped. */
+function skippedCard(sk) {
+  const items = arr(sk.items);
+  if (!items.length) return `<div class="card"><h2>Your skipped trades</h2><p class="muted" style="margin:0">None yet. When you skip a pick, say why; the app then follows it by the plan's rules and shows here whether skipping saved you money or cost you a profit.</p></div>`;
+  const total = (sk.pnl_closed || 0) + (sk.pnl_open || 0);
+  const verdict = !(sk.would_win + sk.would_lose + sk.still_open) ? "No skipped trade would have been bought yet."
+    : total > 0 ? `Skipping has cost you ${rs0(total)} of profit so far.` : total < 0 ? `Skipping has saved you ${rs0(-total)} of losses so far.` : "Skipping has made no difference so far.";
+  return `<div class="card"><h2>Your skipped trades</h2>
+    <p class="small muted" style="margin:0 0 10px">Each skipped pick is followed with the same rules as a paper trade: same buy zone, stop, targets and exits, after charges.</p>
+    <div class="kpis">
+      <div class="kpi"><div class="l">Skipped</div><div class="v">${esc(sk.skipped)}</div><div class="s">${esc(sk.not_filled)} would not have been bought</div></div>
+      <div class="kpi"><div class="l">Would have won / lost</div><div class="v"><span class="pos">${esc(sk.would_win)}</span> / <span class="neg">${esc(sk.would_lose)}</span></div><div class="s">${esc(sk.still_open)} still open</div></div>
+      <div class="kpi"><div class="l">If you had taken them</div><div class="v ${cls(total)}">${srs(total)}</div><div class="s">closed ${srs(sk.pnl_closed)} · open ${srs(sk.pnl_open)}</div></div>
+    </div>
+    <p style="margin:12px 0 8px"><b>${esc(verdict)}</b></p>
+    ${arr(sk.by_reason).length ? `<h3>By your reason</h3><div class="tablewrap"><table><thead><tr><th>Reason</th><th class="n">Trades</th><th class="n">Won / lost</th><th class="n">Still open</th><th class="n">If taken</th></tr></thead><tbody>
+      ${arr(sk.by_reason).map((g) => `<tr><td>${esc(g.reason)}</td><td class="n">${esc(g.count)}</td><td class="n"><span class="pos">${esc(g.wins)}</span> / <span class="neg">${esc(g.losses)}</span></td><td class="n">${esc(g.open || 0)}</td><td class="n ${cls(g.pnl)}">${srs(g.pnl)}</td></tr>`).join("")}
+      </tbody></table></div><p class="small muted" style="margin:6px 0 0">Counts trades that would have been bought, including ones still open.</p>` : ""}
+    <details class="more"><summary>Every skipped trade</summary><div class="tablewrap"><table><thead><tr><th>Stock</th><th>Picked</th><th>Your reason</th><th class="n">If taken</th></tr></thead><tbody>
+      ${items.map((x) => { const w = whatIf(x.whatif); return `<tr class="click" data-call="${esc(x.id)}" tabindex="0"><td class="cell-sym"><b>${esc(x.symbol)}</b><span>#${esc(x.id)}</span></td><td>${esc(fmtDate(x.signal_date, { day: "numeric", month: "short" }))}</td>
+        <td class="small">${esc(x.reason || "-")}</td><td class="n ${w.tone}">${esc(w.short)}${w.settled || !["closed", "open"].includes(obj(x.whatif).status) ? "" : `<br><span class="small muted">still open</span>`}</td></tr>`; }).join("")}
+    </tbody></table></div></details></div>`;
+}
+
 loaders.results = async function () {
   const el = $("#tab-results");
-  const [d0, b0] = await Promise.all([api("/api/dashboard"), api("/api/backtests")]);
-  const d = obj(d0), b = obj(b0);
+  const [d0, b0, s0] = await Promise.all([api("/api/dashboard"), api("/api/backtests"), api("/api/skipped").catch(() => ({}))]);
+  const d = obj(d0), b = obj(b0), sk = obj(s0);
   const results = arr(b.results).map((r) => ({ ...r, metrics: obj(r.metrics) }));
   const act = results.find((r) => r.strategy === b.active);
   const f = act ? obj(act.metrics.full) : {}, early = act ? obj(act.metrics.early) : {}, recent = act ? obj(act.metrics.recent) : {};
@@ -925,6 +991,7 @@ loaders.results = async function () {
   const metricRows = [["trades", "Trades", (v) => esc(v)], ["win_rate", "Win rate", (v) => pct(v, 0)], ["expectancy", "Average per trade", (v) => spct(v, 2)],
     ["cagr_after_cost_tax", "Yearly return after costs and tax", (v) => pct(v)], ["max_drawdown", "Worst fall from a peak", (v) => pct(v, 0)],
     ["max_losing_streak", "Longest losing streak", (v) => esc(v)], ["avg_hold_days", "Average hold (sessions)", (v) => num(v, 0)]];
+  html += skippedCard(sk);
   html += `<details class="card" id="cmpCard"><summary>Compare strategies and re-run backtests</summary>
     <div class="spread" style="margin-bottom:10px"><p class="small muted" style="margin:0;max-width:640px">Each rule set is tested on NSE data since 2021 with the same plan rules as live trades.
       The app uses the one that stayed positive in both 2021–23 and 2024–now and with stops 20% wider or tighter.</p>
@@ -944,6 +1011,11 @@ loaders.results = async function () {
     <div class="tablewrap"><table><thead><tr><th>Stock</th><th>Bought</th><th>Sold</th><th class="n">Return</th><th class="n">Sessions</th><th>Exit</th></tr></thead><tbody id="tradeBody"></tbody></table></div>
   </details>`;
   el.innerHTML = html;
+  $$("tr[data-call]", el).forEach((tr) => {
+    const go = () => openCall(tr.dataset.call);
+    tr.onclick = go;
+    tr.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } };
+  });
 
   const trades = arr(b.trades).slice().sort((x, y) => String(y.exit_date || "").localeCompare(String(x.exit_date || "")));
   const render = (q) => {
@@ -983,6 +1055,7 @@ loaders.chat = async function () {
 const SLASH_COMMANDS = [
   ["/today", "Today's pick, or why there is none"],
   ["/live", "Live check: buy now, wait or skip, for the pick and your trades"],
+  ["/skipped", "Your skipped trades: did skipping save or cost you money?"],
   ["/SYMBOL now", "Live check for one stock, e.g. ABDL now"],
   ["/SYMBOL PRICE", "Check a price you see, e.g. ABDL 812"],
   ["/holdings", "Open and planned trades"],

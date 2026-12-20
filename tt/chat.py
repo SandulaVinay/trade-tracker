@@ -19,8 +19,32 @@ HELP = """Things you can ask (commands work with or without a leading "/", and "
 - "regime" - market health
 - "watch TCS" / "unwatch TCS" - manage your watchlist
 - "bought 12 at 1450" / "sold 12 at 1500" / "average 12 at 1400" - log actions on call #12
+- "skip 12 because price ran away" - skip planned call #12 and say why
+- "skipped" - your skipped trades and whether skipping saved or cost you money
 - "strategy" - backtest results and the active strategy
 - "help" - this menu; type "/" in the chat box to see all commands"""
+
+
+def _fmt_skipped(sk: dict) -> str:
+    if not sk["items"]:
+        return "You haven't skipped any trades yet."
+    total = sk["pnl_closed"] + sk["pnl_open"]
+    lines = [f"Skipped {sk['skipped']}: would have won {sk['would_win']}, lost {sk['would_lose']}, "
+             f"{sk['still_open']} still open, {sk['not_filled']} would not have been bought."]
+    if sk["would_win"] + sk["would_lose"] + sk["still_open"]:
+        lines.append(f"If you had taken them: Rs {total:+,.0f}. "
+                     + ("Skipping has cost you that profit." if total > 0 else
+                        "Skipping has saved you that loss." if total < 0 else "No difference so far."))
+    for g in sk["by_reason"]:
+        lines.append(f"- {g['reason']}: {g['count']} trades, {g['wins']} won / {g['losses']} lost"
+                     + (f" / {g['open']} still open" if g["open"] else "") + f", Rs {g['pnl']:+,.0f}")
+    for x in sk["items"][:8]:
+        w = x["whatif"]
+        res = (f"Rs {w['pnl']:+,.0f} ({w['ret']:+.1%})" + (" so far" if w["status"] == "open" else "")
+               if w.get("status") in ("closed", "open") else
+               "would not have been bought" if w.get("status") == "not_filled" else "checking after the next close")
+        lines.append(f"#{x['id']} {x['symbol']} ({x['signal_date']}): {res}. Reason: {x['reason'] or '-'}")
+    return "\n".join(lines)
 
 
 def _fmt_plan(plan: dict) -> str:
@@ -106,6 +130,20 @@ def _route(m: str) -> dict:
     low = m.lower()
     if low in ("help", "?", "hi", "hello"):
         return {"text": HELP}
+    sk = re.match(r"^skip\s+#?(\d+)\b\s*(?:because\b|:|-)?\s*(.*)$", m, re.I)
+    if sk:
+        cid, reason = int(sk.group(1)), sk.group(2).strip()
+        if not reason:
+            return {"text": f"Why are you skipping #{cid}? For example: \"skip {cid} because the price ran away\". "
+                            "The app follows skipped trades to show whether skipping saved you money."}
+        try:
+            c = tracker.manual(cid, "cancel", None, reason=reason)
+        except ValueError as e:
+            return {"text": f"Could not skip #{cid}: {e}."}
+        return {"text": f"Skipped {c['symbol']} (#{c['id']}). Reason saved: {c['skip_reason']}. The app works out after "
+                        "each NSE close how it would have done; ask \"skipped\" to see it."}
+    if low in ("skipped", "skips", "skipped trades", "my skips"):
+        return {"text": _fmt_skipped(tracker.skipped_summary())}
     mm = re.match(r"^(bought|sold|averaged|average|avg)\s+#?(\d+)\s+(?:at|@)\s*([\d.]+)(?:\s+(?:qty\s*)?(\d+))?", low)
     if mm:
         act = {"bought": "buy", "sold": "sell", "avg": "average", "averaged": "average"}.get(mm.group(1), mm.group(1))

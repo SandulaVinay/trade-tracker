@@ -100,8 +100,21 @@ def conn() -> sqlite3.Connection:
         c.execute("PRAGMA synchronous=NORMAL")
         c.execute("PRAGMA journal_size_limit=67108864")
         c.executescript(SCHEMA)
+        _migrate(c)
         _local.c = c
     return c
+
+
+# columns added after the first release: (table, column, type)
+_ADDED_COLUMNS = [("calls", "skip_reason", "TEXT"), ("calls", "whatif", "TEXT")]
+
+
+def _migrate(c: sqlite3.Connection) -> None:
+    for table, col, typ in _ADDED_COLUMNS:
+        have = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+        if col not in have:
+            c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+    c.commit()
 
 
 _write_lock = threading.RLock()

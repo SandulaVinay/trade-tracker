@@ -101,17 +101,161 @@ def _cause(p, reg, sym: str, i: int, entry_i: int) -> str:
     return f"stock-specific (stock {s_ret:.1%}, industry {sec_ret:.1%}, Nifty 500 {m_ret:.1%})"
 
 
+# ---------------------------------------------------------------- skipped trades: what if you had taken it?
+def what_if(plan: dict, p, reg, signal_date: str) -> dict:
+    """Follow a skipped plan with the paper-trade rules of update_all (same fill, stop, targets, trailing,
+    regime tightening and time exit) without touching the database. Returns how it would have gone."""
+    sym = plan["symbol"]
+    dates = [str(x.date()) for x in p.dates]
+    if sym not in p.close.columns or not dates:
+        return {"status": "no_data"}
+    signal_i = bisect.bisect_right(dates, signal_date) - 1
+    lo, hi = plan["buy_zone"]
+    nc, stop = plan["no_chase_above"], plan["stop"]
+    qty = max(1, int((plan.get("position") or {}).get("qty") or 0))
+    entry = entry_i = None
+    qty_open, realized, charges, highest, t1, t2 = qty, 0.0, 0.0, None, False, False
+    out: dict = {"qty": qty}
+
+    def sell(d, px, q, reason):
+        nonlocal qty_open, realized, charges
+        realized += px * q
+        charges += costs.sell_charges(px * q)
+        qty_open -= q
+        if qty_open <= 0:
+            out.update(status="closed", exit_date=d, exit_price=round(realized / qty, 2), reason=reason)
+
+    last_i = None
+    for i in range(max(signal_i + 1, 1), len(dates)):
+        d = dates[i]
+        o, h, l, c = (float(x[sym].iloc[i]) for x in (p.open, p.high, p.low, p.close))
+        if not np.isfinite(c):
+            continue
+        last_i = i
+        a = float(p.ind["atr"][sym].iloc[i])
+        if entry is None:
+            fill = o if o <= nc else (hi if l <= hi else None)
+            if fill is not None and fill > stop:
+                entry, entry_i, highest = fill, i, c
+                charges = costs.buy_charges(fill * qty)
+                out.update(entry_date=d, entry=round(fill, 2))
+            elif i - signal_i >= PLAN_VALID_SESSIONS:
+                return {"status": "not_filled", "qty": qty, "until": d,
+                        "detail": "The price never came into the buy zone below the no-chase price within 3 sessions."}
+            else:
+                continue
+        if o <= stop:
+            sell(d, o, qty_open, "Stop-loss (gap down)")
+            break
+        if l <= stop:
+            sell(d, stop, qty_open, "Stop-loss" if not t1 else "Trailing stop")
+            break
+        part = max(1, int(round(qty * T1_BOOK_FRACTION)))
+        if not t1 and h >= plan["target1"]:
+            sell(d, max(o, plan["target1"]), min(part, qty_open), "Target 1 hit")
+            t1, stop = True, max(stop, entry)
+            if qty_open <= 0:
+                break
+        if t1 and not t2 and h >= plan["target2"]:
+            sell(d, max(o, plan["target2"]), min(part, qty_open), "Target 2 hit")
+            t2 = True
+            if qty_open <= 0:
+                break
+        highest = max(highest, c)
+        if np.isfinite(a) and t1 and highest - TRAIL_ATR * a > stop:
+            stop = round(highest - TRAIL_ATR * a, 2)
+        if reg["state"].iloc[i] == "OFF" and np.isfinite(a) and c - 2 * a > stop:
+            stop = round(c - 2 * a, 2)
+        if i - entry_i >= TIME_EXIT_DAYS and not t1:
+            sell(d, c, qty_open, f"Time exit (day {i - entry_i}, Target 1 not reached)")
+            break
+    if entry is None:
+        return {"status": "waiting", "qty": qty, "until": dates[last_i] if last_i is not None else signal_date}
+    cost = entry * qty
+    if out.get("status") == "closed":
+        pnl = realized - cost - charges
+    else:
+        last_c = float(p.close[sym].iloc[last_i])
+        pnl = realized + qty_open * last_c - cost - charges
+        out.update(status="open", last_price=round(last_c, 2), stop=stop, qty_open=qty_open)
+    out.update(pnl=round(pnl, 2), ret=round(pnl / cost, 4), until=dates[last_i], t1_hit=t1, t2_hit=t2)
+    return out
+
+
+def _unsettled_skips() -> list[dict]:
+    """Skipped plans whose what-if is not final yet (still waiting to fill, or still open). Only skips made
+    with a reason count: older cancellations (such as a plan superseded by a strategy change) are not yours."""
+    rows = store.q("SELECT * FROM calls WHERE status='cancelled' AND skip_reason IS NOT NULL")
+    return [r for r in rows if not r["whatif"] or json.loads(r["whatif"]).get("status") in ("waiting", "open", "no_data")]
+
+
+def update_skipped(p=None, reg=None, rows: list[dict] | None = None) -> int:
+    rows = _unsettled_skips() if rows is None else rows
+    if not rows:
+        return 0
+    if p is None:
+        start = (date.fromisoformat(min(r["signal_date"] for r in rows)) - timedelta(days=420)).isoformat()
+        p = load_panel(start=start)
+        compute_indicators(p)
+        reg = regime_series(p)
+    for r in rows:
+        try:
+            wi = what_if(json.loads(r["plan"]), p, reg, r["signal_date"])
+        except Exception as e:  # a bad row must not stop the evening update
+            log.warning("what-if for call %s failed: %s", r["id"], e)
+            continue
+        _upd(r["id"], whatif=json.dumps(store.clean(wi), default=str))
+    return len(rows)
+
+
+def skipped_summary() -> dict:
+    """Your skipped trades and how they would have done if you had taken them."""
+    rows = store.q("SELECT id, symbol, name, signal_date, skip_reason, whatif, plan FROM calls "
+                   "WHERE status='cancelled' AND skip_reason IS NOT NULL ORDER BY signal_date DESC, id DESC")
+    items = []
+    for r in rows:
+        wi = json.loads(r["whatif"]) if r["whatif"] else {"status": "pending"}
+        plan = json.loads(r["plan"])
+        items.append({"id": r["id"], "symbol": r["symbol"], "name": r["name"], "signal_date": r["signal_date"],
+                      "reason": r["skip_reason"] or "", "strategy": plan.get("strategy_name"),
+                      "buy_zone": plan.get("buy_zone"), "stop": plan.get("stop"), "whatif": wi})
+    done = [x for x in items if x["whatif"].get("status") == "closed"]
+    live = [x for x in items if x["whatif"].get("status") == "open"]
+    traded = done + live
+    by_reason: dict[str, dict] = {}
+    for x in traded:
+        k = x["reason"] or "No reason given"
+        g = by_reason.setdefault(k, {"reason": k, "count": 0, "pnl": 0.0, "wins": 0, "losses": 0, "open": 0})
+        g["count"] += 1
+        g["pnl"] = round(g["pnl"] + x["whatif"]["pnl"], 2)
+        if x["whatif"]["status"] == "open":
+            g["open"] += 1
+        else:
+            g["wins" if x["whatif"]["pnl"] > 0 else "losses"] += 1
+    return {"items": items, "skipped": len(items),
+            "would_win": sum(1 for x in done if x["whatif"]["pnl"] > 0),
+            "would_lose": sum(1 for x in done if x["whatif"]["pnl"] <= 0),
+            "still_open": len(live),
+            "not_filled": sum(1 for x in items if x["whatif"].get("status") == "not_filled"),
+            "waiting": sum(1 for x in items if x["whatif"].get("status") in ("waiting", "pending", "no_data")),
+            "pnl_closed": round(sum(x["whatif"]["pnl"] for x in done), 2),
+            "pnl_open": round(sum(x["whatif"]["pnl"] for x in live), 2),
+            "by_reason": sorted(by_reason.values(), key=lambda g: -g["count"])}
+
+
 def update_all(red_flag_check: bool = True, as_of: str | None = None) -> dict:
     """Walk every planned/open call through the sessions it has not seen yet, up to `as_of` (default: the
     latest loaded session). Catching up a missed day calls this with that day before replaying its scan."""
     calls = store.q("SELECT * FROM calls WHERE status IN ('planned','open')")
-    if not calls:
+    skipped = _unsettled_skips()
+    if not calls and not skipped:
         return {"updated": 0}
-    start = (date.fromisoformat(min(c["signal_date"] for c in calls)) - timedelta(days=420)).isoformat()
+    start = (date.fromisoformat(min(c["signal_date"] for c in calls + skipped)) - timedelta(days=420)).isoformat()
     p = load_panel(start=start, end=as_of)
     compute_indicators(p)
     reg = regime_series(p)
     dates = [str(x.date()) for x in p.dates]
+    update_skipped(p, reg, skipped)
     n = 0
     for call in calls:
         sym = call["symbol"]
@@ -271,7 +415,8 @@ def averaging_allowed(call: dict) -> tuple[bool, str]:
                    + (f" (latest check: {flag['cause']})" if current and flag.get("cause") else ""))
 
 
-def manual(call_id: int, action: str, price: float, qty: int | None = None, d: str | None = None) -> dict:
+def manual(call_id: int, action: str, price: float, qty: int | None = None, d: str | None = None,
+           reason: str | None = None) -> dict:
     call = store.q1("SELECT * FROM calls WHERE id=?", (call_id,))
     if not call:
         raise CallNotFound("call not found")
@@ -321,8 +466,12 @@ def manual(call_id: int, action: str, price: float, qty: int | None = None, d: s
     elif action == "cancel":
         if call["status"] != "planned":
             raise ValueError("only a planned (unfilled) call can be cancelled; sell an open position instead")
-        _upd(call_id, status="cancelled", exit_reason="cancelled by user")
-        event(call_id, d, "cancel", "Plan cancelled by user")
+        reason = (reason or "").strip()[:300]
+        if not reason:
+            raise ValueError("say why you are skipping it; the app tracks how your skipped trades would have done")
+        _upd(call_id, status="cancelled", exit_reason="skipped by you", skip_reason=reason)
+        event(call_id, d, "cancel", f"Skipped by you. Reason: {reason}. The app keeps following the plan to show "
+                                    "how it would have done.")
     elif action == "live":
         if call["status"] not in ("planned", "open"):
             raise ValueError("call is not active")
@@ -406,6 +555,9 @@ def dashboard(date_from: str | None = None, date_to: str | None = None) -> dict:
             r["ret"] = pnl / cost if cost else None
         elif c["status"] == "open" and c["entry_price"] and c["last_price"]:
             r["ret"] = c["last_price"] / c["entry_price"] - 1
+        if c["status"] == "cancelled" and c.get("skip_reason"):
+            r["skip_reason"] = c["skip_reason"]
+            r["whatif"] = json.loads(c["whatif"]) if c.get("whatif") else None
         calls.append(r)
 
     invested = sum((c["entry_price"] or 0) * (c["qty"] or 0) for c in triggered)

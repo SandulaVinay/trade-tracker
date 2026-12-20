@@ -8,7 +8,7 @@ Last updated **14 Dec 2026**. Read this first when picking the project up. For u
 |---|---|
 | Code | Branch `rebuild/quant-trade-tracker`, pushed. Commits `a9b24ef` (rebuild) and `be59c76` (login and Render support), plus this docs commit |
 | Pull requests | PR #1 (rebuild) and the 30 Nov follow-up PR (strategy rules + dashboard redesign) are **merged into `main`**. The branch `rebuild/quant-trade-tracker` is kept because Render deploys from it |
-| Tests | `python -m pytest -q` gives **73 passed** (all offline) |
+| Tests | `python -m pytest -q` gives **74 passed** (all offline) |
 | Live site | https://trade-tracker-nse.onrender.com: Render **free** Web Service `trade-tracker-nse` (id `srv-dc28hlt6e07s73b32rlg`, Ohio), deployed from the branch above. Login: any username plus `TT_PASSWORD` from the service's Environment tab |
 | Other Render service | `ttd-1` (Docker) already existed in the account; untouched |
 | Local copy | Full history Jan 2020 – 2 Dec 2026 in `data/tracker.db` (~570 MB, git-ignored). **The local app is not running now.** Start it with `python -m tt.app` |
@@ -106,6 +106,13 @@ Closed the open items from the "strategy rules" review and the earlier gaps list
 
 The trade ticket, the chat's `today` answer and the PDF show it. Picks saved before this change have no `explain`, and the ticket falls back to the old checks list. The old `signals._why` (breakout-only wording, even for S3 picks) is gone.
 
+## 20 Dec 2026 update: skipped trades are tracked
+
+- Skipping needs a reason (`tracker.manual(..., "cancel", reason=...)`, API field `reason`, chat `skip 12 because ...`). It is saved in the new `calls.skip_reason` column; `store._migrate` adds new columns to an existing database.
+- `tracker.what_if` follows a skipped plan with the same rules as the paper walk in `update_all`, without writing events, and stores the result in `calls.whatif`. The status is `waiting`, `not_filled`, `open` or `closed`, with P/L after charges. `update_all` refreshes unsettled ones every evening; skipping one also starts a background refresh. A test checks that a skipped twin ends exactly like the paper trade.
+- Only skips with a reason count. Older cancellations, such as HONASA #1 locally (superseded by a strategy change on 23 Nov, stored as "cancelled by user"), are left out.
+- `/api/skipped` (`tracker.skipped_summary`) feeds the Results card and chat `skipped`.
+
 ## Known gaps and open items
 
 - **Live price feed.** NSE's quote API is best effort (403 locally on 14 Dec). A reliable feed means a broker market-data API, which needs the owner's account and usually a daily login. Alerts only fire while the page is open; phone push alerts (for example Telegram) are not built.
@@ -126,7 +133,7 @@ python -m tt.data_sync                # catch up NSE history manually
 ```
 
 ```powershell
-python -m pytest -q                   # 73 tests, offline
+python -m pytest -q                   # 74 tests, offline
 ```
 
 **Refreshing the live site's backtest results:**
