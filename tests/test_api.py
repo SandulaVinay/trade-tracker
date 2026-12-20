@@ -382,6 +382,9 @@ def test_tracker_fill_target1_breakeven_then_stop(api):
     stop0, t1 = plan["stop"], plan["target1"]
     entry = plan["signal_close"]
     assert qty > 0 and plan["buy_zone"][0] <= entry <= plan["buy_zone"][1] < plan["no_chase_above"]
+    # the same plan skipped by the user: its what-if must end exactly like the paper trade below
+    skip_id = tracker.create_call(plan, sig)
+    tracker.manual(skip_id, "cancel", None, reason="Market looks weak")
     cid = tracker.create_call(plan, sig)
     assert cid and tracker.create_call(plan, sig) is None   # only one active call per symbol
     assert _call(cid)["status"] == "planned"
@@ -448,11 +451,38 @@ def test_tracker_fill_target1_breakeven_then_stop(api):
     assert s["total_pnl"] == pytest.approx(sum(x["realized"] - x["entry_price"] * x["qty"] - x["charges"] for x in closed))
     assert pnl > 0
 
+    # what if you had taken the skipped one? Same rules, same result, and it stops updating once settled
+    wi = json.loads(_call(skip_id)["whatif"])
+    assert (wi["status"], wi["entry_date"], wi["entry"], wi["exit_date"], wi["reason"]) == ("closed", d1, entry, d3, "Trailing stop")
+    assert wi["exit_price"] == c["exit_price"] and wi["pnl"] == pytest.approx(pnl) and wi["t1_hit"] is True
+    sk = api.get("/api/skipped").json()
+    mine = next(x for x in sk["items"] if x["id"] == skip_id)
+    assert mine["reason"] == "Market looks weak" and mine["whatif"]["pnl"] == pytest.approx(pnl)
+    assert sk["would_win"] >= 1 and any(g["reason"] == "Market looks weak" and g["wins"] == 1 for g in sk["by_reason"])
+    assert api.get(f"/api/calls/{skip_id}").json()["whatif"]["status"] == "closed"
+    out = _chat(api, "skipped")["text"]
+    assert f"#{skip_id} AAA" in out and "Reason: Market looks weak" in out and "Market looks weak: 1 trades, 1 won" in out
+    assert "Skipping has cost you that profit." in out or "Skipping has saved you that loss." in out
+
+
+def test_skip_by_chat_needs_a_reason(api):
+    cid = tracker.create_call(make_plan("CCC", atr=10.0), _last_session())
+    assert cid
+    ask = _chat(api, f"skip {cid}")["text"]
+    assert ask.startswith(f"Why are you skipping #{cid}?") and _call(cid)["status"] == "planned"
+    done = _chat(api, f"Skip #{cid} because Results Next Week")["text"]
+    assert done.startswith(f"Skipped CCC (#{cid}). Reason saved: Results Next Week.")
+    c = _call(cid)
+    assert (c["status"], c["skip_reason"]) == ("cancelled", "Results Next Week")
+    assert _chat(api, f"skip {cid} because again")["text"].startswith(f"Could not skip #{cid}: only a planned")
+
 
 def test_plan_expires_after_three_sessions_and_limit_fill():
     sig = _last_session()
     b = make_plan("BBB", atr=4.0)
     e = make_plan("EEE", atr=3.0)
+    skip_b = tracker.create_call(b, sig)          # a skipped twin of BBB: its what-if must not fill either
+    tracker.manual(skip_b, "cancel", None, reason="Price ran away")
     bid, eid = tracker.create_call(b, sig), tracker.create_call(e, sig)
     bc, nc, hi = b["signal_close"], b["no_chase_above"], b["buy_zone"][1]
     ec = e["signal_close"]
@@ -468,9 +498,12 @@ def test_plan_expires_after_three_sessions_and_limit_fill():
         kinds.append(c["status"])
         if k < 3:
             assert c["status"] == "planned" and c["last_date"] == d and c["qty"] is None
+            assert json.loads(_call(skip_b)["whatif"]) == {"status": "waiting", "qty": b["position"]["qty"], "until": d}
     assert kinds == ["planned", "planned", "expired"]
     c = _call(bid)
     assert c["exit_reason"] == "not filled within 3 sessions" and c["qty"] is None
+    wi = json.loads(_call(skip_b)["whatif"])
+    assert wi["status"] == "not_filled" and wi["until"] == d
     assert _event_kinds(bid) == ["plan", "expired"]
     assert store.q1("SELECT date FROM call_events WHERE call_id=? AND kind='expired'", (bid,))["date"] == d
     assert bc < nc
@@ -566,7 +599,10 @@ def test_manual_actions(api):
 
     # a planned call can be cancelled, and then nothing else
     pid = tracker.create_call(make_plan("CCC", atr=10.0), _last_session())
-    assert api.post(f"/api/calls/{pid}/action", json={"action": "cancel"}).json()["status"] == "cancelled"
+    assert api.post(f"/api/calls/{pid}/action", json={"action": "cancel"}).status_code == 400   # a reason is required
+    c = api.post(f"/api/calls/{pid}/action", json={"action": "cancel", "reason": "  Price ran away  "}).json()
+    assert (c["status"], c["skip_reason"], c["exit_reason"]) == ("cancelled", "Price ran away", "skipped by you")
+    assert "Reason: Price ran away" in store.q1("SELECT message FROM call_events WHERE call_id=? AND kind='cancel'", (pid,))["message"]
     assert api.post(f"/api/calls/{pid}/action", json={"action": "buy", "price": px}).status_code == 400
 
 
@@ -644,7 +680,7 @@ def test_live_check_endpoints_and_chat(api, monkeypatch):
         d = api.get("/api/live/BBB").json()
         assert d["action"] == "PLAN" and d["price_source"] == "close" and "at the open" in d["title"]
     finally:
-        tracker.manual(cid, "cancel", None)
+        tracker.manual(cid, "cancel", None, reason="test cleanup")
 
 
 def test_cause_analysis_red_flag_and_average_chat(api, monkeypatch):

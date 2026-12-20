@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import logging
 import threading
 import time
@@ -229,6 +230,7 @@ class ActionIn(BaseModel):
     price: float | None = None
     qty: int | None = None
     date: str | None = None
+    reason: str | None = None
 
 
 class ChatIn(BaseModel):
@@ -363,6 +365,7 @@ def calls(status: str | None = None):
     rows = store.q(sql + " ORDER BY id DESC", args)
     for r in rows:
         plan = json.loads(r.pop("plan"))
+        r["whatif"] = json.loads(r["whatif"]) if r.get("whatif") else None
         r["plan_summary"] = {k: plan.get(k) for k in ("buy_zone", "no_chase_above", "target1", "target2", "strategy_name", "data_date")}
         if r["status"] == "closed" and r["entry_price"]:
             r["pnl"] = round(r["realized"] - r["entry_price"] * r["qty"] - r["charges"], 2)
@@ -383,6 +386,7 @@ def call(cid: int):
     tradeplan.fix_exit_text(r["plan"])
     r["events"] = store.q("SELECT * FROM call_events WHERE call_id=? ORDER BY id", (cid,))
     r["average_ok"] = tracker.averaging_allowed(r)[0]
+    r["whatif"] = json.loads(r["whatif"]) if r.get("whatif") else None
     return r
 
 
@@ -391,11 +395,26 @@ def call_action(cid: int, a: ActionIn):
     try:
         if a.action in ("buy", "sell", "average") and not (a.price and a.price > 0):
             raise ValueError("a positive price is required")
-        return tracker.manual(cid, a.action, a.price or 0.0, a.qty, a.date)
+        out = tracker.manual(cid, a.action, a.price or 0.0, a.qty, a.date, a.reason)
+        if a.action == "cancel" and not os.environ.get("TT_NO_SCHEDULER"):   # what-if, in the background
+            threading.Thread(target=_safe_update_skipped, daemon=True).start()
+        return out
     except tracker.CallNotFound as e:
         raise HTTPException(404, str(e))
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+def _safe_update_skipped():
+    try:
+        tracker.update_skipped()
+    except Exception as e:
+        log.warning("what-if update failed: %s", e)
+
+
+@app.get("/api/skipped")
+def skipped():
+    return tracker.skipped_summary()
 
 
 @app.get("/api/summary")

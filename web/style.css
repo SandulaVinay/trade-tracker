@@ -379,3 +379,13 @@ details.more.inline { border-top: 0; margin-top: 0; padding-top: 0; }
 .hist-table .num { text-align: right; }
 .hist-table .good b { color: var(--good-ink); } .hist-table .bad b { color: var(--bad-ink); }
 @media (max-width: 640px) { .hist-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* skip reasons */
+fieldset.chips { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+fieldset.chips legend { padding: 0; margin-bottom: 6px; }
+.why-chip { display: inline-flex; cursor: pointer; position: relative; }
+.why-chip input { position: absolute; opacity: 0; pointer-events: none; }
+.why-chip span { border: 1px solid var(--line-2); border-radius: 999px; padding: 6px 12px; font-size: 14px; color: var(--ink-2); background: var(--surface); }
+.why-chip input:checked + span { background: var(--accent-soft); border-color: var(--accent); color: var(--ink); font-weight: 600; }
+.why-chip input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+#skipNote { width: 100%; box-sizing: border-box; font: inherit; padding: 8px 10px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--surface); color: var(--ink); }
