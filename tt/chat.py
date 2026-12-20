@@ -4,10 +4,13 @@ from __future__ import annotations
 import json
 import re
 
-from . import analysis, llm, pdf, signals, store, tracker, verdict
+from . import analysis, explain, live, llm, pdf, signals, store, tracker, verdict
 
 HELP = """Things you can ask (commands work with or without a leading "/", and "/" shows this menu):
 - "today" or "pick" - today's pick (or why there is none)
+- "ABDL now" or "buy ABDL?" - live check in market hours: buy now, wait, or skip, by the plan's rules
+- "ABDL 812" - the same check for a price you see in your broker app
+- "live" - live check for today's pick and all your trades
 - "TCS", "analyse TCS" / "check Tata Motors" - full trade-setup verdict for any NSE stock
 - "pdf TCS" or "pdf today" - generate a PDF report with sources
 - "holdings" / "open calls" - open and planned calls
@@ -28,7 +31,26 @@ def _fmt_plan(plan: dict) -> str:
              f"Stop Rs {p['stop']} ({p['stop_reason']})",
              f"T1 Rs {p['target1']} (~{p.get('t1_days_median') or '-'} sessions median) | T2 Rs {p['target2']} (~{p.get('t2_days_median') or '-'} sessions)",
              f"Size {pos['qty']} shares (Rs {pos['value']:,}, {pos['pct_capital']}% of capital), max loss Rs {pos['max_loss']:,}"]
-    lines += ["Why: " + " ".join(p.get("why", []))]
+    ex = p.get("explain") or {}
+    if ex:
+        st = ex.get("strategy") or {}
+        lines += ["", f"Strategy: {st.get('name')} ({st.get('key')}) - {st.get('summary', '')}"]
+        lines += ["Why this stock:"] + [f"- {w}" for w in ex.get("reasons", [])]
+        h = ex.get("history") or {}
+        if h.get("trades"):
+            lines += [f"Past trades in {p['symbol']} (same strategy, since {h['since'][:7]}): bought {h['trades']} times, "
+                      f"won {h['wins']}" + (f" (avg {h['avg_gain']:+.1%})" if h["wins"] else "")
+                      + f", lost {h['losses']}" + (f" (avg {h['avg_loss']:+.1%})" if h["losses"] else "")
+                      + f"; {h['avg_ret']:+.1%} per trade on average."]
+            lines += [f"  {t['entry_date']} -> {t['exit_date']}: {t['ret']:+.1%} ({explain.EXIT_WORDS.get(t['reason'], t['reason'])})"
+                      for t in h.get("recent", [])[:3]]
+        elif h:
+            lines += [f"Past trades in {p['symbol']}: none since {h['since'][:7]} with this strategy."]
+        lines += [f"Buy conditions ({ex.get('met')} of {ex.get('total')} met):"]
+        lines += [f"{'[ok]' if c['ok'] else '[x]' if c['ok'] is False else '[?]'} {c['rule']}: {c['value']}"
+                  for c in ex.get("conditions", [])]
+    else:
+        lines += ["Why: " + " ".join(p.get("why", []))]
     comp = p.get("company") or {}
     if comp.get("warnings"):
         lines.append("Warnings: " + "; ".join(comp["warnings"]))
@@ -119,6 +141,9 @@ def _route(m: str) -> dict:
         if a.get("error"):
             return {"text": a["error"]}
         return _verdict_reply(sym, a, narrative=True)
+    live_reply = _live_route(low)
+    if live_reply:
+        return live_reply
     if low in ("today", "pick", "today's pick", "todays pick"):
         sc = signals.latest_scan()
         if not sc:
@@ -181,6 +206,33 @@ def _route(m: str) -> dict:
             return {"text": r["text"]}
         return {"text": f"I could not give a verified answer ({r['reason']}).\n\n{HELP}"}
     return {"text": "I didn't recognise that. Type '/' for commands, or try a stock symbol. " + HELP}
+
+
+_PRICE = r"(?:rs\.?\s*|\u20b9\s*)?(\d+(?:\.\d+)?)"
+_LIVE_PATTERNS = [
+    re.compile(r"^(?:(?:should|can) i buy|buy|now|live)\s+([a-z0-9&-]+)(?:\s+(?:at|@)\s*" + _PRICE + r")?\s*\??$"),
+    re.compile(r"^([a-z0-9&-]+)\s+(?:now|live)\s*\??$"),
+    re.compile(r"^([a-z0-9&-]+)\s+(?:(?:at|@)\s*)?" + _PRICE + r"\s*\??$"),
+]
+
+
+def _live_route(low: str) -> dict | None:
+    """Live buy/wait/skip check. Returns None when the message is not a live-check request."""
+    if low in ("live", "now", "live check"):
+        res = live.check_all()
+        if not res["items"]:
+            return {"text": "No pick or open trade to check right now."}
+        return {"text": "\n\n".join(live.chat_text(d) for d in res["items"]), "live": res}
+    for pat in _LIVE_PATTERNS:
+        mm = pat.match(low)
+        if mm:
+            sym = analysis.resolve_symbol(mm.group(1))
+            if not sym:
+                return None
+            price = float(mm.group(2)) if mm.lastindex and mm.lastindex >= 2 and mm.group(2) else None
+            d = live.check(sym, price)
+            return {"text": live.chat_text(d), "live": d}
+    return None
 
 
 def _strategy_block() -> dict:

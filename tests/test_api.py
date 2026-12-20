@@ -256,6 +256,19 @@ def test_daily_scan_on_synthetic_data(offline, api):
     assert pick["expiry"]["next_monthly"] == "2026-11-23"   # last Tuesday 24 Nov is a holiday
     assert sc["checked"] == [{"symbol": "EEE", "name": "Epsilon Pharma Ltd", "blocked": False, "block_reasons": [],
                               "warnings": []}]
+    # the pick explains itself: strategy, reasons, and every buy condition with its value
+    ex = pick["explain"]
+    assert ex["strategy"]["key"] == "S2" and ex["strategy"]["how"] and ex["strategy"]["summary"]
+    assert ex["reasons"] == pick["why"] and any("52-week high" in w for w in ex["reasons"])
+    assert ex["total"] == len(ex["conditions"]) >= 12 and ex["met"] >= ex["total"] - 1
+    assert not [c for c in ex["conditions"] if c["ok"] is False], ex["conditions"]   # a pick never fails a rule
+    groups = {c["group"] for c in ex["conditions"]}
+    assert groups == {"Liquid stock in an uptrend", "Buy signal: 52-week-high breakout", "Market and portfolio",
+                      "Company checks"}
+    assert all(c["value"] not in (None, "") for c in ex["conditions"])
+    h = ex["history"]   # the pick's own record under this strategy, replayed on the saved history
+    assert h["symbol"] == "EEE" and h["strategy"] == "S2" and h["trades"] == h["wins"] + h["losses"]
+    assert h["until"] == END.isoformat() and any(w.startswith("Past record on") for w in ex["reasons"])
     r = api.get("/api/today").json()
     assert r["status"] == "pick" and r["pick"]["symbol"] == "EEE"
     scans = api.get("/api/scans").json()
@@ -604,6 +617,34 @@ def test_live_trade_books_targets_and_trails(api):
     assert json.loads(c["plan"])["_t2_done"] is True and c["qty_open"] == qty - 2 * part
     assert "Target reached: book profit" not in _steps(cid)
     assert act(action="sell", price=t2 + 3, date=_last_session()).json()["status"] == "closed"
+
+
+def test_live_check_endpoints_and_chat(api, monkeypatch):
+    from tt import live
+    monkeypatch.setattr(live, "market_state", lambda now=None: "open")
+    plan = make_plan("BBB", atr=5.0)
+    cid = tracker.create_call(plan, _last_session())
+    lo, hi = plan["buy_zone"]
+    try:
+        d = api.get("/api/live/BBB", params={"price": hi - 1}).json()
+        assert d["action"] == "BUY" and d["call_id"] == cid and d["price_source"] == "typed" and d["qty"] > 0
+        assert api.get("/api/live/bbb", params={"price": hi + 1}).json()["action"] == "WAIT"
+        assert api.get("/api/live/BBB", params={"price": plan["stop"] - 1}).json()["action"] == "SKIP"
+        assert api.get("/api/live/BBB", params={"price": 0}).status_code == 400
+        # no network in tests: the live quote is refused, so the user is asked to type the price
+        d = api.get("/api/live/BBB").json()
+        assert d["action"] == "NOPRICE" and "Type the price" in d["detail"]
+        assert api.get("/api/live/ZZZZ", params={"price": 10}).json()["action"] == "NONE"
+        res = api.get("/api/live").json()
+        assert res["market"] == "open" and "BBB" in [x["symbol"] for x in res["items"]]
+        out = _chat(api, f"BBB {hi - 1}")["text"]
+        assert out.startswith("Buy ") and "price you typed" in out
+        # market closed and no live quote: plan the next open from the last close
+        monkeypatch.setattr(live, "market_state", lambda now=None: "closed")
+        d = api.get("/api/live/BBB").json()
+        assert d["action"] == "PLAN" and d["price_source"] == "close" and "at the open" in d["title"]
+    finally:
+        tracker.manual(cid, "cancel", None)
 
 
 def test_cause_analysis_red_flag_and_average_chat(api, monkeypatch):

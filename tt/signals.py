@@ -8,7 +8,7 @@ from datetime import date, datetime, time, timedelta
 import numpy as np
 import pandas as pd
 
-from . import data_sync, news, store, tradeplan
+from . import data_sync, explain, news, store, tradeplan
 from .confidence import Fact, two_date_check
 from .config import (DEFAULT_CAPITAL, MAX_NEW_ENTRIES_PER_MONTH, MAX_OPEN_POSITIONS, MAX_SECTOR_POSITIONS,
                      REGIME_PARTIAL_SIZE)
@@ -152,10 +152,15 @@ def cross_check_price(xc, sym: str, close: float, d: str) -> tuple[dict | None, 
 # ---------------------------------------------------------------- scan
 def _row(p, sym: str, i: int = -1) -> dict:
     out = {"close": float(p.close[sym].iloc[i]), "raw_close": float(p.raw_close[sym].iloc[i])}
-    for k in ("atr", "sma20", "sma50", "sma200", "hi252", "hi252_prev", "lo20", "rsi14", "vol_ratio",
-              "deliv_ratio", "mom_score", "ret63", "ret21", "sector_rank", "med_turnover"):
+    for k in ("atr", "sma20", "sma50", "sma200", "hi252", "hi252_prev", "lo20", "rsi14", "rsi2", "vol_ratio",
+              "deliv_ratio", "mom_score", "ret63", "ret21", "sector_rank", "med_turnover", "rs63", "rs126"):
+        if k not in p.ind:
+            out[k] = None
+            continue
         v = p.ind[k][sym].iloc[i]
         out[k] = float(v) if pd.notna(v) else None
+    v = p.open[sym].iloc[i]
+    out["open"] = float(v) if pd.notna(v) else None
     v = p.deliv_per[sym].iloc[i]
     out["deliv_per"] = float(v) if pd.notna(v) else None
     # convert adjusted levels to today's raw price scale (identical unless a corporate action is pending)
@@ -352,7 +357,20 @@ def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, c
         plan["company_facts"] = chk["facts"]
         plan["surveillance_urls"] = chk["surveillance_urls"]
         plan["chart"] = [{"date": str(x.date()), "close": round(float(v), 2)} for x, v in p.raw_close[sym].iloc[-180:].dropna().items()]
-        plan["why"] = _why(sym, row, strat, rr)
+        ranked = [x for _, x in all_sigs.get(key, [])]
+        why_not = {c["symbol"]: "; ".join(c["block_reasons"][:1]) or "failed a company check"
+                   for c in checked if c["blocked"]}
+        skipped = []
+        for x in ranked[:ranked.index(sym)] if sym in ranked else []:
+            if x in held:
+                skipped.append(f"{x} (already held)")
+            elif x in why_not:
+                skipped.append(f"{x} ({why_not[x]})")
+        plan["explain"] = explain.build(strat, row, p.names[sym], p.industry[sym], result["regime"], caps,
+                                        plan["company"], stats, rank=ranked.index(sym) + 1 if sym in ranked else None,
+                                        n_signals=len(ranked), skipped=skipped, blocked=chk["block_reasons"],
+                                        history=explain.stock_history(strat, p, sym, end=d))
+        plan["why"] = plan["explain"]["reasons"]
         if as_of:
             plan["replayed"] = True
         result.update(status="pick", pick=plan,
@@ -388,20 +406,6 @@ def portfolio_caps(d: str, industry: pd.Series) -> dict:
     return {"open_or_planned": len(active), "max_open": MAX_OPEN_POSITIONS,
             "entries_this_month": filled + waiting, "max_entries_per_month": MAX_NEW_ENTRIES_PER_MONTH,
             "sector_counts": sector_counts, "max_per_sector": MAX_SECTOR_POSITIONS, "full_reason": reason}
-
-
-def _why(sym, row, strat, rr) -> list[str]:
-    out = [f"Signal: {strat.name} ({strat.key}) fired on the {rr.name.date()} close."]
-    if row.get("hi252_prev"):
-        out.append(f"Close Rs {row['close']:.2f} vs prior 52-week high Rs {row['hi252_prev']:.2f}.")
-    if row.get("vol_ratio"):
-        out.append(f"Volume {row['vol_ratio']:.1f}x its 20-day average.")
-    if row.get("deliv_per") is not None and row.get("deliv_ratio"):
-        out.append(f"Delivery {row['deliv_per']:.1f}% ({row['deliv_ratio']:.2f}x its 20-day average).")
-    out.append(f"Above 50-DMA Rs {row['sma50']:.2f} and 200-DMA Rs {row['sma200']:.2f}.")
-    if row.get("sector_rank") is not None:
-        out.append(f"Industry strength percentile {row['sector_rank']:.0%} (3-month return vs other industries).")
-    return out
 
 
 def _save(d: str, result: dict) -> None:

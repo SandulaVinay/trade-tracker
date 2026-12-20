@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import analysis, chat, data_sync, llm, pdf, signals, store, tracker, tradeplan
+from . import analysis, chat, data_sync, live, llm, pdf, signals, store, tracker, tradeplan
 from .config import (DAILY_SCAN_HOUR_IST, DAILY_SCAN_MINUTE_IST, DEFAULT_CAPITAL, REPORTS_DIR, WEB_DIR)
 from .strategies import BY_KEY, CATALOG
 
@@ -310,6 +310,20 @@ def _next_session(d: str | None) -> str | None:
     while not signals.is_trading_day(x, hs):
         x += timedelta(days=1)
     return x.isoformat()
+
+
+@app.get("/api/live")
+def live_all():
+    """Live buy/wait/skip/hold check for today's pick and every planned or open trade."""
+    return live.check_all()
+
+
+@app.get("/api/live/{symbol}")
+def live_one(symbol: str, price: float | None = None):
+    """Live check for one symbol; pass ?price= to check a price typed by the user."""
+    if price is not None and not price > 0:
+        raise HTTPException(400, "price must be positive")
+    return live.check(symbol, price)
 
 
 @app.get("/api/home")

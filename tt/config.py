@@ -120,6 +120,12 @@ REVIEW_DAYS = 15
 T1_BOOK_FRACTION = 1 / 3
 AVERAGE_MAX_TRANCHES = 1
 
+# ---------------------------------------------------------------- live check (market hours)
+# "nse" = NSE quote API (best effort; NSE may refuse it), "off" = typed prices only.
+LIVE_PROVIDER = os.environ.get("TT_LIVE_PROVIDER", "nse").lower()
+LIVE_QUOTE_TTL_S = 20            # reuse a quote for this many seconds
+LIVE_STALE_S = 300               # warn when the exchange timestamp is older than this
+
 # ---------------------------------------------------------------- costs & tax (FY 2026-27)
 COST_STT = 0.001                 # each side, delivery
 COST_STAMP_BUY = 0.00015

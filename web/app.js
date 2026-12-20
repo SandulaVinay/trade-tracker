@@ -295,6 +295,64 @@ function checksList(plan, verdictBlocked) {
   return `<ul class="checks">${out.map(([k, s, t]) => `<li><span class="${k}" aria-hidden="true">${s}</span><span>${esc(t)}</span></li>`).join("")}</ul>`;
 }
 
+/** Why this stock / strategy / buy conditions, from plan.explain (built by the scan). */
+function whyBlock(ex, isPick) {
+  return `<div class="why"><h3>${isPick ? "Why this stock" : "What the rules say"}</h3>
+    <ul class="reasons">${arr(ex.reasons).map((r) => `<li>${esc(rupee(r))}</li>`).join("")}</ul></div>`;
+}
+const EXIT_WORDS = { "stop": "Stop-loss", "stop (gap)": "Stop-loss (gap down)", "trailing stop": "Trailing stop",
+  "target 1": "Target 1", "target 2": "Target 2", "time exit": "Day-45 time exit", "max hold": "Max holding time",
+  "rank exit": "Left the top ranks" };
+/** This stock's own record under the strategy: every earlier buy signal, traded by the same rules. */
+function historyBlock(h, sym) {
+  if (!h) return "";
+  h = obj(h);
+  const since = fmtDate(h.since, { month: "short", year: "numeric" });
+  const head = `<h3>Past trades in ${esc(sym)} <span class="muted">· same strategy, since ${esc(since)}</span></h3>`;
+  if (!h.trades) return `<div class="hist">${head}<p class="small muted" style="margin:0">This strategy hasn't bought ${esc(sym)} since ${esc(since)}, so there's no record for this stock. Only the strategy's overall record applies.</p></div>`;
+  const tone = (v) => (v > 0 ? "good" : v < 0 ? "bad" : "");
+  const rows = arr(h.recent).map((t) => `<tr><td>${esc(fmtDate(t.entry_date, { day: "numeric", month: "short", year: "2-digit" }))}<br><span class="muted">${esc(rs(t.entry))}</span></td>
+      <td>${esc(fmtDate(t.exit_date, { day: "numeric", month: "short", year: "2-digit" }))}<br><span class="muted">${esc(rs(t.avg_exit))}</span></td>
+      <td class="num ${tone(t.ret)}"><b>${spct(t.ret)}</b><br><span class="muted">${esc(t.hold_days)} days</span></td>
+      <td>${esc(EXIT_WORDS[t.reason] || t.reason || "-")}</td></tr>`).join("");
+  return `<div class="hist">${head}
+    <div class="hist-stats">
+      <div><span>Times bought</span><b>${esc(h.trades)}</b></div>
+      <div class="good"><span>Won</span><b>${esc(h.wins)}</b>${h.wins ? `<small>avg ${spct(h.avg_gain)}</small>` : ""}</div>
+      <div class="bad"><span>Lost</span><b>${esc(h.losses)}</b>${h.losses ? `<small>avg ${spct(h.avg_loss)}</small>` : ""}</div>
+      <div class="${tone(h.avg_ret)}"><span>Average per trade</span><b>${spct(h.avg_ret)}</b><small>after costs</small></div>
+    </div>
+    <p class="small muted" style="margin:6px 0">Best ${spct(h.best)}, worst ${spct(h.worst)}; held about ${esc(Math.round(h.avg_hold_days || 0))} trading days on average.
+      ${h.trades < 5 ? "Only a few trades, so treat this as a hint, not proof." : ""}</p>
+    <details class="more inline"><summary>Last ${arr(h.recent).length} trade${arr(h.recent).length === 1 ? "" : "s"}</summary>
+      <div style="overflow-x:auto"><table class="hist-table"><thead><tr><th>Bought</th><th>Sold</th><th class="num">Result</th><th>Why it ended</th></tr></thead>
+      <tbody>${rows}</tbody></table></div></details></div>`;
+}
+function strategyBlock(st) {
+  st = obj(st);
+  const t = st.tested ? obj(st.tested) : null;
+  return `<div class="strat"><h3>Strategy: ${esc(st.name)} <span class="muted">(${esc(st.key)})</span></h3>
+    <p class="small" style="margin:0 0 6px">${esc(rupee(st.summary))}</p>
+    ${t ? `<p class="small muted" style="margin:0 0 6px">Tested on 2021–26 NSE data: ${esc(t.trades)} trades, ${pct(t.win_rate, 0)} won,
+      ${spct(t.expectancy)} per trade after costs, ${pct(t.cagr_after_cost_tax)} a year (Nifty 500 ${pct(t.bench_cagr)}).</p>` : ""}
+    <details class="more inline"><summary>How the strategy works</summary>
+      <ol class="plain small">${arr(st.how).map((h) => `<li>${esc(rupee(h))}</li>`).join("")}</ol></details></div>`;
+}
+function conditionsBlock(ex, plan) {
+  const groups = [];
+  arr(ex.conditions).forEach((c) => {
+    let g = groups.find((x) => x.name === c.group);
+    if (!g) groups.push((g = { name: c.group, rows: [] }));
+    g.rows.push(c);
+  });
+  const warn = arr(obj(plan.company).warnings).filter((w) => !/Profit down|could not be read/.test(w));
+  const mark = (ok) => (ok === true ? ["ok", "✓"] : ok === false ? ["x", "✕"] : ["na", "?"]);
+  return `<h3>Buy conditions <span class="muted">· ${esc(ex.met)} of ${esc(ex.total)} met</span></h3>
+    <div class="cgroups">${groups.map((g) => `<div class="cgroup"><div class="cg">${esc(g.name)}</div>
+      <ul class="conds">${g.rows.map((c) => { const [k, m] = mark(c.ok); return `<li class="${k}"><span class="m" aria-label="${k === "ok" ? "met" : k === "x" ? "not met" : "not checked"}">${m}</span><span class="r">${esc(rupee(c.rule))}</span><span class="val">${esc(rupee(c.value))}</span></li>`; }).join("")}</ul></div>`).join("")}</div>
+    ${warn.length ? `<ul class="checks" style="margin-top:8px">${warn.map((w) => `<li><span class="no" aria-hidden="true">!</span><span>${esc(w)}</span></li>`).join("")}</ul>` : ""}`;
+}
+
 /** The trade ticket: one card with everything needed to place the order. */
 function ticket(plan, ctx = {}) {
   plan = obj(plan);
@@ -316,6 +374,7 @@ function ticket(plan, ctx = {}) {
     </ol>
     <p class="small muted" style="margin:-4px 0 14px">Not at Target 1 by day ${esc(plan.time_exit_day || 45)}? Sell at the close. If the price gaps below the stop, the loss can be bigger than planned.</p>` : "";
   const chart = arr(plan.chart).map((p) => ({ x: p.date, y: p.close }));
+  const ex = plan.explain ? obj(plan.explain) : null;
   return `<div class="card ticket ${isPick ? "" : "ref"}">
     <div class="ticket-top">
       <span class="side ${side[1]}">${side[0]}</span>
@@ -323,6 +382,7 @@ function ticket(plan, ctx = {}) {
       <div class="when">${isPick ? `Buy on<b>${esc(fmtDate(ctx.nextSession))}</b>` : `Levels from<b>${esc(fmtDate(plan.data_date))}</b>`}<span>NSE close ${esc(fmtDate(plan.data_date, { day: "numeric", month: "short" }))}</span></div>
     </div>
     ${!isPick && ctx.note ? `<div class="banner ${ctx.noteKind || "warn"}" style="margin-bottom:14px"><div class="ico">${ctx.noteKind === "bad" ? "✕" : "!"}</div><div><b>${esc(ctx.note)}</b>${ctx.noteDetail ? `<p>${esc(ctx.noteDetail)}</p>` : ""}</div></div>` : ""}
+    ${ex ? whyBlock(ex, isPick) + strategyBlock(ex.strategy) + historyBlock(ex.history, plan.symbol) : ""}
     <div class="levels">
       <div class="lv buy"><div class="l">Buy</div><div class="v">${rs(bz[1])}</div><div class="s">or lower · zone from ${rs(bz[0])}</div></div>
       <div class="lv stop"><div class="l">Stop-loss</div><div class="v">${rs(plan.stop)}</div><div class="s">${spct(from(plan.stop))} · sell all</div></div>
@@ -338,10 +398,9 @@ function ticket(plan, ctx = {}) {
       ${isNum(plan.t1_hit_rate) ? `<div><div class="l">Past trades that hit Target 1</div><div class="v">${pct(plan.t1_hit_rate, 0)}${isNum(plan.t1_days_median) ? ` <span class="muted small">in ~${esc(plan.t1_days_median)} sessions</span>` : ""}</div></div>` : ""}
     </div>
     ${steps}
-    <h3>Checks</h3>
-    ${checksList(plan, ctx.blocked)}
-    <details class="more"><summary>Why this stock, chart and rules</summary>
-      <ul class="plain small">${arr(plan.why).map((w) => `<li>${esc(rupee(w))}</li>`).join("")}</ul>
+    ${ex ? conditionsBlock(ex, plan) : `<h3>Checks</h3>${checksList(plan, ctx.blocked)}`}
+    <details class="more"><summary>${ex ? "Chart and exit rules" : "Why this stock, chart and rules"}</summary>
+      ${ex ? "" : `<ul class="plain small">${arr(plan.why).map((w) => `<li>${esc(rupee(w))}</li>`).join("")}</ul>`}
       ${lineChart(chart, { label: (plan.symbol || "") + " price, last 6 months", refs: [
         { y: plan.stop, label: "Stop", color: "var(--bad)" }, { y: plan.target1, label: "T1", color: "var(--good)" }, { y: plan.target2, label: "T2", color: "var(--good)" }] })}
       <h3>If it goes up</h3><ul class="plain small">${arr(plan.if_up).map((w) => `<li>${esc(rupee(w))}</li>`).join("")}</ul>
@@ -472,6 +531,8 @@ loaders.today = async function () {
   if (rw) html += `<div class="banner ${rw[0]}"><div class="ico">${rw[1]}</div><div><b>${rw[2]}</b>
     <p>${rw[3]} ${isNum(reg.breadth) ? `${pct(reg.breadth, 0)} of Nifty 500 stocks are in an uptrend; the index is ${reg.index > reg.index_200dma ? "above" : "below"} its 200-day average.` : ""}</p></div></div>`;
 
+  html += `<div id="liveBox"></div>`;
+
   // to-do list
   const todo = [];
   if (pick) todo.push(["act", pick.symbol, `Buy on ${fmtDate(h.next_session)}`, "New trade. Follow the 4 steps on the ticket below."]);
@@ -528,7 +589,91 @@ loaders.today = async function () {
   $("#toResults").onclick = () => showTab("results");
   bindPositionActions(el, positions);
   bindAnalyse(el);
+  liveRefresh();
 };
+
+// ------------------------------------------------------------------ live check (market hours)
+const LIVE_STYLE = { BUY: "good", BOOK: "good", SELL: "bad", SKIP: "bad", WAIT: "warn", PLAN: "acc", HOLD: "", NOPRICE: "", NONE: "" };
+const LIVE_WORD = { BUY: "Buy now", BOOK: "Book profit", SELL: "Sell", SKIP: "Skip", WAIT: "Wait", PLAN: "At the open", HOLD: "Hold", NOPRICE: "No price", NONE: "-" };
+const LIVE_ALERT = ["BUY", "BOOK", "SELL", "SKIP"];
+let liveTimer = null;
+const liveLast = {};   // symbol -> last action, to alert only on a change
+
+function liveItem(d) {
+  const st = LIVE_STYLE[d.action] ?? "";
+  const src = d.price_source === "typed" ? "price you typed" : d.price_source === "close" ? "last NSE close"
+    : d.as_of ? `NSE ${String(d.as_of).slice(11, 16)}` : "";
+  return `<li class="live-item">
+    <span class="live-act ${st}">${esc(LIVE_WORD[d.action] || d.action)}</span>
+    <div class="live-body">
+      <div class="t"><span class="who">${esc(d.symbol)}</span>${isNum(d.price) ? ` · ${rs(d.price)} <span class="muted small">${esc(src)}</span>` : ""}</div>
+      <div class="live-title">${esc(rupee(d.title))}</div>
+      <div class="d">${esc(rupee(d.detail))}</div>
+      ${d.warning ? `<div class="d warn-ink">${esc(d.warning)}</div>` : ""}
+      ${d.status === "open" ? `<div class="live-levels small"><span>Stop <b class="neg">${rs(d.stop)}</b></span><span>Target 1 <b>${rs(d.target1)}</b></span><span>Target 2 <b>${rs(d.target2)}</b></span>${isNum(d.day_low) ? `<span>Day low ${rs(d.day_low)}</span>` : ""}</div>`
+        : isNum(d.limit) ? `<div class="live-levels small"><span>Buy limit <b>${rs(d.limit)}</b></span><span>Stop <b class="neg">${rs(d.stop)}</b></span><span>No-chase <b>${rs(d.no_chase_above)}</b></span>${isNum(d.day_low) ? `<span>Day low ${rs(d.day_low)}</span>` : ""}</div>` : ""}
+      <form class="live-price" data-sym="${esc(d.symbol)}">
+        <label class="small muted" for="lp-${esc(d.symbol)}">Price in your broker app</label>
+        <input id="lp-${esc(d.symbol)}" inputmode="decimal" autocomplete="off" placeholder="e.g. ${isNum(d.price) ? num(d.price) : "812"}">
+        <button type="submit" class="btn btn-sm">Check</button>
+      </form>
+    </div></li>`;
+}
+
+function liveNotify(d) {
+  const prev = liveLast[d.symbol];
+  liveLast[d.symbol] = d.action;
+  if (prev === undefined || prev === d.action || !LIVE_ALERT.includes(d.action) || d.price_source === "typed") return;
+  toast(`${d.symbol}: ${rupee(d.title)}`);
+  try {
+    if ("Notification" in window && Notification.permission === "granted")
+      new Notification(`${d.symbol}: ${LIVE_WORD[d.action]}`, { body: rupee(d.title), tag: "tt-" + d.symbol });
+  } catch (e) {}
+}
+
+function bindLiveForms(box) {
+  $$(".live-price", box).forEach((f) => {
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      const v = parseFloat(String($("input", f).value).replace(/[₹,\s]/g, ""));
+      if (!(v > 0)) { toast("Type the price you see, for example 812"); return; }
+      const btn = $("button", f); btn.disabled = true;
+      try {
+        const d = obj(await api(`/api/live/${encodeURIComponent(f.dataset.sym)}?price=${v}`));
+        f.closest(".live-item").outerHTML = liveItem(d);
+        bindLiveForms(box);
+      } catch (err) { toast(err.message); btn.disabled = false; }
+    };
+  });
+}
+
+async function liveRefresh() {
+  clearTimeout(liveTimer);
+  const box = $("#liveBox");
+  if (!box || currentTab() !== "today") return;
+  let res;
+  try { res = obj(await api("/api/live")); } catch (e) { box.innerHTML = ""; return; }
+  const items = arr(res.items);
+  const open = res.market === "open", pre = res.market === "pre-open";
+  if (!items.length) { box.innerHTML = ""; return; }
+  // don't wipe a price the user is typing
+  if (box.contains(document.activeElement) && document.activeElement.tagName === "INPUT") {
+    liveTimer = setTimeout(liveRefresh, 30000);
+    return;
+  }
+  const canAsk = "Notification" in window && Notification.permission === "default";
+  box.innerHTML = `<div class="card live">
+    <div class="spread"><div><h2>${open ? "Live check" : pre ? "Pre-open check" : "Live check (market closed)"}</h2>
+      <p class="small muted" style="margin:0">${open ? `Updates every 30 seconds · ${esc(fmtTime(res.at))}.` : pre ? "Opens at 9:15. Prices are indicative." : "Market hours are 9:15–3:30 on trading days. Plan your order now."} Rules only: it can't tell where the price goes next.</p></div>
+      ${canAsk ? `<button type="button" class="btn btn-sm" id="liveAlerts">Turn on alerts</button>` : ""}</div>
+    <ul class="live-list">${items.map(liveItem).join("")}</ul></div>`;
+  items.forEach(liveNotify);
+  bindLiveForms(box);
+  const al = $("#liveAlerts");
+  if (al) al.onclick = async () => { try { await Notification.requestPermission(); } catch (e) {} liveRefresh(); };
+  if ((open || pre) && document.visibilityState === "visible") liveTimer = setTimeout(liveRefresh, 30000);
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") liveRefresh(); });
 
 function bindAnalyse(el) {
   $$("[data-an]", el).forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); openAnalysis(a.dataset.an); }));
@@ -837,6 +982,9 @@ loaders.chat = async function () {
 };
 const SLASH_COMMANDS = [
   ["/today", "Today's pick, or why there is none"],
+  ["/live", "Live check: buy now, wait or skip, for the pick and your trades"],
+  ["/SYMBOL now", "Live check for one stock, e.g. ABDL now"],
+  ["/SYMBOL PRICE", "Check a price you see, e.g. ABDL 812"],
   ["/holdings", "Open and planned trades"],
   ["/average", "Positions below entry and the averaging verdict"],
   ["/upcoming", "Stocks close to a 52-week-high breakout"],

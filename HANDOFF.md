@@ -1,6 +1,6 @@
 # Handoff: Trade Tracker rebuild
 
-Last updated **2 Dec 2026**. Read this first when picking the project up. For usage, see `README.md`.
+Last updated **14 Dec 2026**. Read this first when picking the project up. For usage, see `README.md`.
 
 ## Where things stand
 
@@ -8,7 +8,7 @@ Last updated **2 Dec 2026**. Read this first when picking the project up. For us
 |---|---|
 | Code | Branch `rebuild/quant-trade-tracker`, pushed. Commits `a9b24ef` (rebuild) and `be59c76` (login and Render support), plus this docs commit |
 | Pull requests | PR #1 (rebuild) and the 30 Nov follow-up PR (strategy rules + dashboard redesign) are **merged into `main`**. The branch `rebuild/quant-trade-tracker` is kept because Render deploys from it |
-| Tests | `python -m pytest -q` gives **59 passed** (all offline) |
+| Tests | `python -m pytest -q` gives **73 passed** (all offline) |
 | Live site | https://trade-tracker-nse.onrender.com: Render **free** Web Service `trade-tracker-nse` (id `srv-dc28hlt6e07s73b32rlg`, Ohio), deployed from the branch above. Login: any username plus `TT_PASSWORD` from the service's Environment tab |
 | Other Render service | `ttd-1` (Docker) already existed in the account; untouched |
 | Local copy | Full history Jan 2020 – 2 Dec 2026 in `data/tracker.db` (~570 MB, git-ignored). **The local app is not running now.** Start it with `python -m tt.app` |
@@ -82,7 +82,33 @@ Closed the open items from the "strategy rules" review and the earlier gaps list
   - today's scan picked GABRIEL;
   - the database was backed up first.
 
+## 14 Dec 2026 update: live check in market hours
+
+**Problem.** After the open, the owner couldn't tell whether to buy. Example: ABDL's plan said buy at ₹824 or lower, the price dipped to ₹812, and the question was whether to wait for lower.
+
+**Built.**
+- **Entry-rule backtest** (`backtest.run(entry=..., entry_k=...)`, `scripts/entry_study.py`). Buying at the open beat waiting for dips: dip rules cut the S3 win rate from 53% to 33–45%, and the 2024–now return to about 1% or less. README "Entry rules" has the table.
+- **Live check** (`tt/live.py`): `decide()` turns a plan plus a price into buy now / wait / skip (not bought) or sell / book profit / hold (bought). Rules and thresholds are in the README "Live check" section.
+- **Endpoints:** `GET /api/live` (pick plus every planned and open call) and `GET /api/live/{symbol}?price=` (typed price).
+- **Chat:** `ABDL now`, `ABDL 812`, `should I buy ABDL at 812`, `live`.
+- **Today screen:** a live card that refreshes every 30 seconds in market hours, has a price box per row, and offers optional browser alerts while the page is open.
+
+**Price source caveat.** NSE's `quote-equity` API answered HTTP 403 from the local machine on 14 Dec, so live prices may be missing; it is untested from Render. The check then asks for a typed price, which always works. After a refusal, NSE is not asked again for 5 minutes, so the page stays fast.
+
+## 20 Dec 2026 update: every pick explains itself
+
+`tt/explain.py` builds `plan["explain"]` for each daily pick (`signals.run_scan`) and for any stock check (`analysis.analyse`):
+- **reasons:** why this stock. Trend, the trigger (an RSI(2) dip for S3, a 52-week-high breakout for S2), its rank among today's signals and why any higher-ranked stock was skipped, and the strategy's tested record.
+- **strategy:** a summary plus the full find / trigger / buy / exit / size rules, built from `config.py` so the text can't drift from the code.
+- **conditions:** every rule with its actual value and met / not met / not checked. Groups: liquid uptrend, buy signal, market and portfolio, company checks.
+
+- **history:** the strategy's own record on this stock. `backtest.stock_record` replays every earlier buy signal of that one stock with the full trading rules (`run(..., only=sym)`), one position at a time, from 2021 or from the stock's 200th session. The daily scan loads only ~1.5 years, so `explain.stock_history` reloads all saved history when the database has it (about 4 s). A cloud server has only ~1.5 years, so it uses `seed/stock_records.json` (every strategy x every stock, written by `scripts/export_seed.py`) when that covers a longer period. Re-run the export after a big history change.
+
+The trade ticket, the chat's `today` answer and the PDF show it. Picks saved before this change have no `explain`, and the ticket falls back to the old checks list. The old `signals._why` (breakout-only wording, even for S3 picks) is gone.
+
 ## Known gaps and open items
+
+- **Live price feed.** NSE's quote API is best effort (403 locally on 14 Dec). A reliable feed means a broker market-data API, which needs the owner's account and usually a daily login. Alerts only fire while the page is open; phone push alerts (for example Telegram) are not built.
 
 - **Free Render tier.** The keep-awake ping (2 Dec) stops the idle sleep, but the disk is still wiped on every restart or deploy. The paper calls are then rebuilt by the catch-up replay; hand-entered data on the live copy ("I bought it", sales, watchlist, capital, chat) is lost. Staying awake uses up to 744 of the account's 750 free hours a month, shared with `ttd-1`. A durable record needs a paid disk or an external store (e.g. a private GitHub repo written with a token the owner creates).
 - **Not backtested:** the averaging rule, the quality check and the F&O open-interest context. Demergers are not adjusted.
@@ -100,7 +126,7 @@ python -m tt.data_sync                # catch up NSE history manually
 ```
 
 ```powershell
-python -m pytest -q                   # 59 tests, offline
+python -m pytest -q                   # 73 tests, offline
 ```
 
 **Refreshing the live site's backtest results:**
@@ -111,6 +137,8 @@ python -m pytest -q                   # 59 tests, offline
 **Deploy branch:** the live service deploys from `rebuild/quant-trade-tracker`, not `main`. Keep that branch, or switch the branch in Render → Settings before deleting it.
 
 ## Suggested next steps
+
+**First:** during market hours, open the Today screen and check whether the live card gets NSE prices on the live site. If it doesn't, type prices or choose a broker feed to add.
 
 1. Run the local app every evening, or leave it running, and paper-trade for 30+ calls before risking money. Then compare live expectancy with the backtest in the Calls tab.
 2. Decide whether the live site's hand-entered data must survive deploys: a paid instance with a disk, or an external store.
