@@ -131,6 +131,7 @@ function setChips(html) {
   $("#statuschips").innerHTML = html;
   const d = $("#chipData"); if (d) d.onclick = () => showTab("data");
   const c = $("#chipCap"); if (c) c.onclick = editCapital;
+  const k = $("#chipSave"); if (k) k.onclick = () => showTab("data");
 }
 async function editCapital() {
   showModal(`<h2 style="margin:0 0 4px">Trading capital</h2>
@@ -146,6 +147,38 @@ async function editCapital() {
     catch (er) { $("#capMsg").textContent = er.message; }
   };
 }
+/** Today screen before the first scan: says whether the data is on its way. */
+const emptyMsg = (job) => (job && job.name && !job.finished
+  ? "<b>Getting your data ready</b>The bar above shows how far it has got."
+  : "<b>No data yet</b>Press “Update now” at the top to download it.");
+/** Progress bar while the server downloads data and rebuilds the trades: 0 to 100%. */
+function renderJobBar(job, running) {
+  const el = $("#jobbar"), p = obj(job.progress);
+  const show = running && isNum(p.pct);
+  el.classList.toggle("hidden", !show);
+  if (!show) { el.innerHTML = ""; return; }
+  const v = Math.max(0, Math.min(100, Math.floor(p.pct)));
+  if (!el.firstChild) {
+    el.innerHTML = `<div class="top"><b id="jbStage"></b><span class="pc" id="jbPct"></span></div>
+      <div class="track" id="jbTrack" role="progressbar" aria-label="Setup progress" aria-valuemin="0" aria-valuemax="100"><div class="fill" id="jbFill"></div></div>
+      <div class="small muted" id="jbNote"></div>`;
+  }
+  $("#jbStage").textContent = p.stage || "Starting";
+  $("#jbPct").textContent = v + "%";
+  $("#jbFill").style.width = v + "%";
+  $("#jbTrack").setAttribute("aria-valuenow", v);
+  const first = job.name === "bootstrap", sv = obj(lastStatus.saving);
+  $("#jbNote").textContent = [p.detail, !first ? "" : sv.enabled && sv.ready ? "Your saved trades are already loaded. Today's prices and pick follow when this reaches 100%."
+    : sv.enabled ? "Loading your saved trades first." : "Your trades and picks are not complete until this reaches 100%. Restarting the server starts it again from 0%."]
+    .filter(Boolean).join(" · ");
+}
+/** Says so when an entry is not in the outside database yet, or when there is none and a restart erases entries. */
+function savingChip(sv) {
+  if (sv.enabled && !sv.ready) return `<span class="chip" title="${esc(sv.error || "")}"><span class="dot ${sv.error ? "bad" : "warn"}"></span>Saved trades not loaded yet</span>`;
+  if (sv.enabled && sv.error && sv.pending) return `<span class="chip" title="${esc(sv.error)}. Trying again automatically."><span class="dot bad"></span>Not saved yet</span>`;
+  if (sv.wiped_on_restart) return `<button type="button" class="chip" id="chipSave" title="Entries on this server are erased when it restarts. Click for details."><span class="dot warn"></span>Not backed up</button>`;
+  return "";
+}
 async function loadStatus() {
   let s;
   try { s = obj(await api("/api/status")); } catch (e) {
@@ -157,15 +190,18 @@ async function loadStatus() {
   const job = obj(s.job);
   const running = !!(job.name && !job.finished);
   const fresh = !!(s.fresh && s.latest_data);
-  const jobLabel = { daily: "Updating data", backtest: "Running backtests", bootstrap: "First-time download" }[job.name] || job.name;
+  const jobLabel = { daily: "Updating data", backtest: "Running backtests", bootstrap: "Setting up" }[job.name] || job.name;
   setChips(`
     ${running ? `<span class="chip"><span class="spin"></span>${esc(jobLabel)}…</span>` : ""}
     ${!running && job.finished && job.ok === false ? `<span class="chip" title="${esc(arr(job.log).slice(-1)[0] || "")}"><span class="dot bad"></span>Last update failed</span>` : ""}
+    ${savingChip(obj(s.saving))}
     <button type="button" class="chip" id="chipData" title="Latest NSE closing data in the app. Click for sources.">
       <span class="dot ${fresh ? "good" : "warn"}"></span>${s.latest_data ? `NSE ${esc(fmtDate(s.latest_data, { day: "numeric", month: "short" }))}${fresh ? "" : " · old"}` : "No data yet"}</button>
     <button type="button" class="chip hide-sm" id="chipCap" title="Change trading capital">Capital ${esc(rs0(s.capital))}</button>`);
   $$("[data-job]").forEach((b) => (b.disabled = running));
   window.__job = job;
+  renderJobBar(job, running);
+  const em = $("#emptyMsg"); if (em) em.innerHTML = emptyMsg(job);
   $$(".joblog[data-live]").forEach((jl) => (jl.textContent = jobText(job)));
   if (statusLoaded && job.finished && job.finished !== lastJobFinished) runLoader(currentTab());
   lastJobFinished = job.finished || null;
@@ -474,6 +510,42 @@ function bindPositionActions(el, rows) {
   }));
 }
 
+/** Record a trade made at the broker, whether or not the app picked it. */
+function ownTradeForm() {
+  showModal(`<h2 style="margin:0 0 6px">Add my own trade</h2>
+    <p class="muted small" style="margin:0">For shares you already bought at your broker. The app works out a stop-loss and targets from its
+      rules, follows the trade from your buy date, and tells you each evening what to do. It doesn't use up one of the app's 8 places.</p>
+    <form id="ownForm"><div class="fields">
+      <label class="field">Stock<input class="inp" id="owSym" list="owList" required autocomplete="off" placeholder="e.g. MCX"></label>
+      <datalist id="owList"></datalist>
+      <label class="field">Price you paid per share (₹)<input class="inp" id="owPx" inputmode="decimal" required></label>
+      <label class="field">Shares<input class="inp" id="owQty" inputmode="numeric" required></label>
+      <label class="field">Bought on<input class="inp" id="owDate" type="date" max="${esc(istToday())}" value="${esc(istToday())}" required></label></div>
+    <div class="actions"><button class="btn btn-primary" type="submit" id="owGo">Add trade</button>
+      <button type="button" class="btn" id="owNo">Cancel</button></div><div id="owMsg" class="small neg" role="alert"></div></form>`);
+  $("#owSym").focus();
+  $("#owNo").onclick = closeModal;
+  let timer;
+  $("#owSym").oninput = () => { clearTimeout(timer); timer = setTimeout(async () => {
+    const v = $("#owSym") && $("#owSym").value.trim(); if (!v || v.length < 2) return;
+    try { const r = arr(await api("/api/search?q=" + encodeURIComponent(v))); if ($("#owList")) $("#owList").innerHTML = r.map((x) => `<option value="${esc(x.symbol)}">${esc(x.name)}</option>`).join(""); } catch (e) {}
+  }, 250); };
+  $("#ownForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const num = (id) => Number($(id).value.replace(/[,₹\s]/g, ""));
+    const price = num("#owPx"), qty = num("#owQty");
+    if (!(price > 0)) { $("#owMsg").textContent = "Enter the price you paid per share."; $("#owPx").focus(); return; }
+    if (!(qty > 0) || !Number.isInteger(qty)) { $("#owMsg").textContent = "Enter a whole number of shares."; $("#owQty").focus(); return; }
+    $("#owGo").disabled = true; $("#owMsg").textContent = "";
+    try {
+      const c = obj(await post("/api/calls", { symbol: $("#owSym").value.trim(), price, qty, date: $("#owDate").value || null }));
+      toast(`${c.symbol} added to your trades`); runLoader(currentTab()); openCall(c.id);
+      // the server follows the trade from the buy date to the latest close in the background: show that when it is done
+      setTimeout(() => { runLoader(currentTab()); const m = $("#cRemove"); if (modalOpen() && m && m.dataset.id === String(c.id) && !m.dataset.sure) openCall(c.id); }, 9000);
+    } catch (er) { if ($("#owMsg")) { $("#owMsg").textContent = er.message; $("#owGo").disabled = false; } }
+  };
+}
+
 /** Forms for logging what the user actually did at the broker. */
 function actionForm(kind, p) {
   if (kind === "skip") {
@@ -551,7 +623,7 @@ loaders.today = async function () {
     <p class="lead">${h.data_date ? `Based on the NSE close of <b>${esc(fmtDate(h.data_date))}</b>${h.run_at ? ` · checked ${esc(fmtTime(h.run_at))}` : ""}` : "No scan yet"} · the scan runs every trading day after 6:45 pm.</p>`;
 
   if (!h.status) {
-    html += `<div class="card empty"><b>No data yet</b>Press <b>Update now</b> at the top. The first download of NSE history takes a few minutes.
+    html += `<div class="card empty"><div id="emptyMsg">${emptyMsg(window.__job)}</div>
       <div class="joblog" data-live style="margin-top:12px;text-align:left">${esc(jobText(window.__job || {}))}</div></div>`;
     el.innerHTML = html;
     return;
@@ -773,6 +845,7 @@ async function openCall(id) {
       ${open && c.average_ok ? `<button type="button" class="btn" data-c="average">I added more</button>` : ""}
       ${open && c.mode !== "live" ? `<button type="button" class="btn btn-quiet" data-c="live" title="Stop simulating; you'll log real fills">I hold this for real</button>` : ""}
       <button type="button" class="btn btn-quiet" id="cPdf">Download PDF</button>
+      ${c.origin === "own" ? `<button type="button" class="btn btn-quiet" id="cRemove" data-id="${esc(c.id)}">Remove (added by mistake)</button>` : ""}
     </div>
     ${c.status === "cancelled" && c.skip_reason ? (() => { const w = whatIf(c.whatif); return `<div class="banner ${w.tone === "pos" ? "warn" : w.tone === "neg" ? "good" : ""}" style="margin-top:14px"><div class="ico">?</div><div>
       <b>You skipped it: ${esc(c.skip_reason)}</b><p>${esc(w.text)}</p>
@@ -788,6 +861,12 @@ async function openCall(id) {
     }
     actionForm(b.dataset.c, p);
   }));
+  const cRm = $("#cRemove");
+  if (cRm) cRm.onclick = async () => {
+    if (cRm.dataset.sure !== "1") { cRm.dataset.sure = "1"; cRm.textContent = "Tap again to remove it for good"; cRm.classList.add("btn-danger"); return; }
+    try { await api(`/api/calls/${c.id}`, { method: "DELETE" }); closeModal(); toast(`${c.symbol} removed`); runLoader(currentTab()); }
+    catch (e) { toast(e.message); }
+  };
   const cPdf = $("#cPdf");
   if (cPdf) cPdf.onclick = () => pdfDownload(cPdf, async () => obj(await post(`/api/pdf/call/${encodeURIComponent(c.id)}`)).pdf);
 }
@@ -822,8 +901,8 @@ loaders.trades = async function () {
   const d = obj(await api("/api/dashboard" + (q.toString() ? "?" + q : "")));
   const rows = arr(d.calls);
   const seg = [["all", "All"], ["30", "30 days"], ["7", "7 days"], ["today", "Today"]];
-  el.innerHTML = `<h1 class="page-title">My trades</h1>
-    <p class="lead">Every pick the app has made, and what happened to it. Tap a trade for its full history.</p>
+  el.innerHTML = `<div class="spread"><h1 class="page-title">My trades</h1><button type="button" class="btn btn-primary" id="addOwn">Add my own trade</button></div>
+    <p class="lead">Every pick the app has made, plus trades you added. Tap a trade for its full history.</p>
     <div class="row" style="margin-bottom:14px"><div class="seg" role="group" aria-label="Date range">
       ${seg.map(([k, l]) => `<button type="button" data-range="${k}" class="${tradesRange.key === k ? "on" : ""}" aria-pressed="${tradesRange.key === k}">${l}</button>`).join("")}</div>
       <span class="small muted">by the day the stock was picked</span></div>
@@ -839,7 +918,7 @@ loaders.trades = async function () {
         return `<div class="kpi"><div class="l">Skipped by you</div><div class="v">${sk.length}</div><div class="s">${w.length ? `if taken: <span class="${cls(tot)}">${srs(tot)}</span>` : "results after the next close"}</div></div>`; })()}
     </div>
     ${rows.length ? `<div class="tablewrap"><table><thead><tr><th>Stock</th><th>Status</th><th>Picked</th><th class="n">Bought at</th><th class="n">Shares</th><th class="n">Result</th><th>Note</th></tr></thead><tbody>
-      ${rows.map((r) => `<tr class="click" data-call="${esc(r.id)}" tabindex="0"><td class="cell-sym"><b>${esc(r.symbol)}</b><span>#${esc(r.id)}</span></td>
+      ${rows.map((r) => `<tr class="click" data-call="${esc(r.id)}" tabindex="0"><td class="cell-sym"><b>${esc(r.symbol)}</b><span>${r.origin === "own" ? "added by you" : "#" + esc(r.id)}</span></td>
         <td>${statusBadge(r.status)}</td><td>${esc(fmtDate(r.signal_date, { day: "numeric", month: "short" }))}</td>
         <td class="n">${rs(r.entry_price)}</td><td class="n">${esc(r.qty ?? "-")}</td>
         ${r.status === "cancelled" && r.skip_reason ? (() => { const w = whatIf(r.whatif); return `<td class="n"><span class="small muted">if taken</span><br><span class="${w.tone}">${esc(w.short)}</span></td>
@@ -847,6 +926,7 @@ loaders.trades = async function () {
         : `<td class="n ${cls(r.ret)}">${isNum(r.pnl) ? srs(r.pnl) + "<br>" : ""}<span class="small">${isNum(r.ret) ? spct(r.ret) : "-"}</span></td>
         <td class="small muted">${esc(r.exit_reason || (r.status === "open" ? "Now " + rs(r.last_price) : ""))}</td></tr>`}`).join("")}</tbody></table></div>`
       : `<div class="card empty"><b>No trades in this range</b>Picks from the daily scan appear here.</div>`}`;
+  $("#addOwn").onclick = ownTradeForm;
   $$("[data-range]", el).forEach((b) => (b.onclick = () => {
     const today = istToday(), k = b.dataset.range;
     tradesRange = { key: k, ...({ today: { from: today, to: today }, 7: { from: shiftIso(today, 6), to: today },
@@ -1145,14 +1225,67 @@ $("#chatform").onsubmit = async (e) => {
 };
 
 // ------------------------------------------------------------------ DATA & SOURCES
+function savingCard(sv) {
+  const body = sv.enabled
+    ? `<p style="margin:0"><span class="dot ${sv.error ? "bad" : "good"}"></span> ${sv.error ? `There is a problem: ${esc(sv.error)}. The app keeps trying.`
+        : `Saved in your own database, so a restart does not erase them.${sv.saved_at ? ` Last saved ${esc(fmtTime(sv.saved_at))}.` : ""}`}</p>
+      ${sv.pending ? `<p class="small muted" style="margin:6px 0 0">${esc(sv.pending)} change${sv.pending === 1 ? "" : "s"} waiting to be sent.</p>` : ""}`
+    : sv.wiped_on_restart
+      ? `<p style="margin:0"><span class="dot warn"></span> <b>Not backed up.</b> This free server erases its disk whenever it restarts, and your entries go with it.
+          To keep them, create a free Neon database and add its link in Render as <code>TT_DATABASE_URL</code>. The README has the steps.</p>`
+      : `<p style="margin:0"><span class="dot good"></span> Saved on this computer.</p>`;
+  return `<div class="card"><h2>Your trades, skips and settings</h2>${body}</div>`;
+}
+const BACKUP_KINDS = { weekly: "Friday night", update: "Before an app update", restore: "Before a restore" };
+function backupsCard(b) {
+  const items = arr(b.items);
+  const what = (x) => `${esc(x.trades)} trade${x.trades === 1 ? "" : "s"}, ${esc(x.skips)} skipped, ${esc(x.watchlist)} on watchlist`;
+  return `<div class="card" id="backups"><h2>Backups</h2>
+    ${b.enabled ? `<p class="small muted" style="margin:0 0 10px">Made by itself every Friday night, and each time an app update is pushed. The newest ${esc(b.keep)} of each kind are kept; the oldest goes only after a new one is stored and checked.</p>`
+      : `<p class="small muted" style="margin:0 0 10px">Automatic backups start when the free database is connected. Until then you can download a copy.</p>`}
+    ${b.error ? `<p class="small neg">The last backup failed: ${esc(b.error)}. The app tries again within an hour; older backups are untouched.</p>` : ""}
+    ${items.length ? `<ul class="backup-list">${items.map((x) => `<li><div><b>${esc(fmtTime(x.made_at))}</b> · ${esc(BACKUP_KINDS[x.kind] || x.kind)}<div class="small muted">${what(x)}</div></div>
+      <div class="row"><a class="btn btn-sm" href="/api/backups/${esc(x.id)}" download>Download</a><button type="button" class="btn btn-sm" data-restore="${esc(x.id)}">Restore</button></div></li>`).join("")}</ul>`
+      : b.enabled ? `<p class="muted">No backup yet. The first is made once there is something to save.</p>` : ""}
+    <div class="actions"><a class="btn btn-sm" href="/api/backups/current" download>Download a copy now</a>
+      <button type="button" class="btn btn-sm" id="bkFileBtn">Restore from a file</button><input type="file" id="bkFile" accept=".json,application/json" hidden aria-label="Backup file"></div>
+    <div id="bkMsg" class="small" role="status"></div></div>`;
+}
+function bindBackups() {
+  const done = (r) => { toast(r.status === "waiting" ? "The app is busy updating. Your backup goes back at the next safe point." : `Restored ${r.trades} trade${r.trades === 1 ? "" : "s"}`); runLoader("data"); loadStatus(); };
+  const ask = (html, go) => {
+    showModal(`<h2 style="margin:0 0 6px">Restore this backup?</h2><p style="margin:0 0 12px">${html}</p>
+      <p class="muted small" style="margin:0 0 12px">It replaces your current trades, skips, watchlist, chat and capital. Anything newer than the backup is removed.
+        ${obj(lastStatus.saving).enabled ? "A backup of what you have now is made first, so you can undo this." : "A copy of what you have now is kept in the app's data/backups folder first."}</p>
+      <div class="actions"><button type="button" class="btn btn-danger" id="rsGo">Restore it</button><button type="button" class="btn" id="rsNo">Cancel</button></div><div id="rsMsg" class="small neg" role="alert"></div>`);
+    $("#rsNo").onclick = closeModal;
+    $("#rsGo").onclick = async () => {
+      $("#rsGo").disabled = true;
+      try { const r = obj(await go()); closeModal(); done(r); } catch (e) { $("#rsMsg").textContent = e.message; $("#rsGo").disabled = false; }
+    };
+  };
+  $$("[data-restore]").forEach((x) => (x.onclick = () => ask(esc(x.closest("li").querySelector("div").innerText), () => post(`/api/backups/${x.dataset.restore}/restore`))));
+  $("#bkFileBtn").onclick = () => $("#bkFile").click();
+  $("#bkFile").onchange = async () => {
+    const f = $("#bkFile").files[0]; if (!f) return;
+    let doc; try { doc = JSON.parse(await f.text()); } catch (e) { doc = null; }
+    $("#bkFile").value = "";
+    const calls = doc && doc.tables && doc.tables.calls;
+    if (!Array.isArray(calls)) { $("#bkMsg").textContent = "This is not a Trade Tracker backup file."; $("#bkMsg").className = "small neg"; return; }
+    ask(`<b>${esc(f.name)}</b>, made ${esc(fmtTime(doc.made_at))}, with ${calls.length} trade${calls.length === 1 ? "" : "s"}.`, () => post("/api/backups/restore", doc));
+  };
+}
 loaders.data = async function () {
   const el = $("#tab-data");
-  const s = obj(await api("/api/sources"));
+  const [s0, bk] = await Promise.all([api("/api/sources"), api("/api/backups")]);
+  const s = obj(s0);
   const summary = arr(s.summary), recent = arr(s.recent), rejected = arr(s.rejected), uni = obj(s.universe);
   const st = (x) => `<span class="badge ${x === "ok" ? "good" : x === "date_mismatch" ? "bad" : ""}">${esc(x === "ok" ? "verified" : x === "date_mismatch" ? "rejected" : x || "-")}</span>`;
   const noData = `<p class="muted">No NSE files yet. Press “Update now”.</p>`;
   el.innerHTML = `<h1 class="page-title">Data &amp; sources</h1>
     <p class="lead">Prices come only from official NSE files. A file is used only if the date in its name matches the date inside it.</p>
+    ${savingCard(obj(lastStatus.saving))}
+    ${backupsCard(obj(bk))}
     <div class="card"><h2>Data feeds</h2>
       ${summary.length ? `<div class="tablewrap"><table><thead><tr><th>Feed</th><th>Status</th><th class="n">Files</th><th>From</th><th>To</th></tr></thead><tbody>
       ${summary.map((r) => `<tr><td>${esc(r.kind)}</td><td>${st(r.status)}</td><td class="n">${esc(r.n ?? "-")}</td><td>${esc(r.first)}</td><td>${esc(r.last)}</td></tr>`).join("")}</tbody></table></div>` : noData}
@@ -1170,6 +1303,7 @@ loaders.data = async function () {
       <li><b>Tier 2</b>: Reuters, Bloomberg, Business Standard, ET, Mint, BusinessLine, FE, Moneycontrol. Context only.</li>
       <li><b>Tier 3–4</b>: aggregators, blogs, social media, Telegram, YouTube: never used.</li>
       <li>Unconfirmed bad news can block a buy; unconfirmed good news never triggers one.</li></ul></details>`;
+  bindBackups();
 };
 
 // ------------------------------------------------------------------ boot

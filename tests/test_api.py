@@ -794,3 +794,106 @@ def test_pipeline_catches_up_missed_sessions_in_order(monkeypatch):
         with store.tx() as cx:   # leave no extra open call for later tests
             cx.execute("DELETE FROM call_events WHERE call_id IN (SELECT id FROM calls WHERE id = ?)", (cid,))
             cx.execute("DELETE FROM calls WHERE id = ?", (cid,))
+
+
+def test_first_start_reports_progress_from_0_to_100(monkeypatch):
+    from tt import app as appmod, corp_actions, data_sync
+    seen = []
+
+    def look():
+        seen.append(dict(appmod.JOB["progress"]))
+
+    def prices(a, b, progress=None, **k):
+        for n in range(1, 5):
+            progress(n, 4)
+            look()
+        return {"ok": 4}
+
+    def actions(progress=None, **k):
+        for n in range(1, 3):
+            progress(n, 2)
+            look()
+        return {}
+
+    days = ["2026-01-05", "2026-01-06", "2026-01-07"]
+    monkeypatch.setattr(appmod, "JOB", {"log": [], "progress": None})
+    monkeypatch.setattr(data_sync, "sync_range", prices)
+    monkeypatch.setattr(data_sync, "sync_universe", lambda: 0)
+    monkeypatch.setattr(corp_actions, "sync_all", actions)
+    monkeypatch.setattr(signals, "missed_sessions", lambda upto: days)
+    monkeypatch.setattr(tracker, "update_all", lambda **k: look() or {})
+    monkeypatch.setattr(signals, "run_scan", lambda **k: look() or {"status": "no_trade", "message": "x"})
+    last_sync = store.kv_get("last_sync")
+    try:
+        appmod.bootstrap_job()
+    finally:
+        store.kv_set("last_sync", last_sync)
+    pct = [x["pct"] for x in seen]
+    assert pct == sorted(pct) and 0 < pct[0] < 25          # only ever moves forward
+    assert seen[0]["stage"] == "Downloading NSE price history" and seen[0]["detail"] == "1 of 4 files"
+    replay = [x for x in seen if "Rebuilding" in x["stage"]]
+    assert replay[0]["pct"] < replay[-1]["pct"] < 92 and replay[-1]["detail"] == "2 of 3 trading days"
+    assert appmod.JOB["progress"]["pct"] == 100
+
+
+def test_add_my_own_trade(api):
+    """A stock bought at the broker that the app never picked (or picked before a restart lost it)."""
+    days = [r["date"] for r in store.q("SELECT DISTINCT date FROM prices ORDER BY date DESC LIMIT 4")]
+    now = datetime.fromisoformat(_last_session()).replace(hour=19, tzinfo=config.IST)
+    before = {r["id"] for r in store.q("SELECT id FROM calls")}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(store, "now_ist", lambda: now)
+        post = lambda **k: api.post("/api/calls", json={"symbol": "DDD", "price": 1, "qty": 5, **k})  # noqa: E731
+        assert post(symbol="NOSUCH").status_code == 404 and post(symbol=" ").status_code == 404
+        assert post(price=0).status_code == 400 and post(qty=0).status_code == 400
+        assert "future" in post(date="2099-01-01").json()["detail"] and post(date="1 Jan").status_code == 400
+        assert "Not enough NSE price history" in post(date="2001-01-01").json()["detail"]
+        assert {r["id"] for r in store.q("SELECT id FROM calls")} == before          # a refused entry leaves nothing
+        caps = signals.portfolio_caps("2099-01-01", pd.Series(dtype=str))["open_or_planned"]
+
+        close = store.q1("SELECT close FROM prices WHERE symbol='DDD' AND date=?", (days[3],))["close"]
+        r = api.post("/api/calls", json={"symbol": "ddd", "price": close, "qty": 9, "date": days[2]})
+        assert r.status_code == 200, r.text
+        c = r.json()
+        plan = json.loads(c["plan"])
+        assert (c["status"], c["mode"], c["origin"], c["qty"], c["entry_date"]) == ("open", "live", "own", 9, days[2])
+        assert plan["data_date"] == days[3] and plan["signal_close"] == close   # levels as of the evening before the purchase
+        assert c["stop"] == plan["stop"] < close < plan["target1"] < plan["target2"]
+        assert plan["position"]["qty"] == 9 and "You added this trade" in plan["stop_reason"]
+        assert signals.portfolio_caps("2099-01-01", pd.Series(dtype=str))["open_or_planned"] == caps   # uses no place
+        assert "already" in api.post("/api/calls", json={"symbol": "DDD", "price": close, "qty": 9}).json()["detail"]
+
+        tracker.update_all(red_flag_check=False, only=c["id"])                  # catches up from the buy date
+        assert _call(c["id"])["last_date"] == days[0]
+        pos = next(x for x in api.get("/api/home").json()["positions"] if x["id"] == c["id"])
+        assert pos["origin"] == "own" and pos["steps"] and pos["sessions_held"] == 3
+        d = add_session({"DDD": (close, close, plan["stop"] - 2, plan["stop"] - 1)})
+        tracker.update_all(red_flag_check=False)
+        assert _call(c["id"])["status"] == "open" and "alert" in _event_kinds(c["id"])   # real money: it tells, you sell
+        assert d == _last_session()
+        other = next(iter(before))
+        assert api.delete(f"/api/calls/{other}").status_code == 400               # the app's own picks stay on record
+        assert api.delete(f"/api/calls/{c['id']}").json() == {"ok": True}
+        assert api.get(f"/api/calls/{c['id']}").status_code == 404 and not _event_kinds(c["id"])
+        assert api.delete(f"/api/calls/{c['id']}").status_code == 404
+
+        # bought far above the last close: the levels are measured from the price paid, never a stop above it
+        far = tracker.add_own("DDD", round(close * 2, 2), 1)
+        assert far["stop"] < close * 2 < json.loads(far["plan"])["target1"] and "your buy price" in json.loads(far["plan"])["stop_reason"]
+        tracker.remove_own(far["id"])
+
+
+def test_rescan_does_not_bring_back_a_skipped_pick(api):
+    sig = "2026-10-30"
+    cid = tracker.create_call(make_plan("DDD", atr=3.0), sig)
+    assert not tracker.already_decided("DDD", sig)
+    tracker.manual(cid, "cancel", None, reason="No money free")
+    assert tracker.already_decided("DDD", sig) and not tracker.already_decided("DDD", "2026-10-29")
+
+
+def test_half_saved_day_is_rolled_back():
+    with pytest.raises(RuntimeError):
+        with store.tx():
+            store.kv_set("half", 1)      # a transaction inside another one
+            raise RuntimeError("stopped here")
+    assert store.kv_get("half") is None

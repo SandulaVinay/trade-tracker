@@ -39,6 +39,10 @@ HISTORY_START = "2020-01-01"
 # which needs ~560 calendar days). Full backtests need the full history and run locally.
 HISTORY_DAYS = int(os.environ.get("TT_HISTORY_DAYS", "0") or 0)   # 0 = full history from HISTORY_START
 SEED_DIR = ROOT / "seed"
+# Postgres link for what must survive a wiped disk (see tt/cloud.py). Keep it secret; set it on one server only.
+DATABASE_URL = os.environ.get("TT_DATABASE_URL", "").strip()
+VERSION = os.environ.get("RENDER_GIT_COMMIT", "")[:7]                 # set by Render; a new one means an update was pushed
+DISK_IS_WIPED = bool(os.environ.get("RENDER")) and not DATABASE_URL   # the free Render disk, with no outside copy
 
 # Paper-trade record. When the app (or a free cloud server, whose disk is wiped on sleep or deploy) was not
 # running on a trading evening, the next start replays each missed session in order from NSE data, so no

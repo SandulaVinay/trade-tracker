@@ -377,7 +377,8 @@ def run_scan(capital: float | None = None, deep_checks: int = MAX_DEEP_CHECKS, c
                       message=f"Pick for next session: {p.names[sym]} ({sym}) via {strat.name}.")
         if create_call:
             from . import tracker
-            tracker.create_call(plan, d)
+            if not tracker.already_decided(sym, d):
+                tracker.create_call(plan, d)
     if as_of:
         result["message"] += (f" (Caught up on {run_at:%d %b %Y}: the app was not running that evening, so this "
                               f"session was replayed from saved NSE data.)")
@@ -389,10 +390,10 @@ def portfolio_caps(d: str, industry: pd.Series) -> dict:
     """Live versions of the backtest's portfolio limits. Counts open calls plus calls still planned from an
     earlier day (a plan created by an earlier run of today's scan is the same pick and is not counted)."""
     active = store.q("SELECT symbol, status, signal_date, entry_date FROM calls "
-                     "WHERE status='open' OR (status='planned' AND signal_date < ?)", (d,))
-    month = d[:7]
+                     "WHERE origin IS NULL AND (status='open' OR (status='planned' AND signal_date < ?))", (d,))
+    month = d[:7]   # trades you added yourself (origin 'own') do not use up the strategy's places
     # entries this month: fills dated this month (any status) plus earlier plans still waiting to fill
-    filled = store.q1("SELECT COUNT(*) n FROM calls WHERE substr(entry_date,1,7)=? AND signal_date < ?", (month, d))["n"]
+    filled = store.q1("SELECT COUNT(*) n FROM calls WHERE origin IS NULL AND substr(entry_date,1,7)=? AND signal_date < ?", (month, d))["n"]
     waiting = sum(1 for r in active if r["status"] == "planned" and r["signal_date"][:7] == month)
     sector_counts: dict[str, int] = {}
     for r in active:

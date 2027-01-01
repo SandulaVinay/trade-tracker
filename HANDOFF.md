@@ -8,7 +8,7 @@ Last updated **14 Dec 2026**. Read this first when picking the project up. For u
 |---|---|
 | Code | Branch `rebuild/quant-trade-tracker`, pushed. Commits `a9b24ef` (rebuild) and `be59c76` (login and Render support), plus this docs commit |
 | Pull requests | PR #1 (rebuild) and the 30 Nov follow-up PR (strategy rules + dashboard redesign) are **merged into `main`**. The branch `rebuild/quant-trade-tracker` is kept because Render deploys from it |
-| Tests | `python -m pytest -q` gives **74 passed** (all offline) |
+| Tests | `python -m pytest -q` gives **96 passed** (95 and 1 skipped without `psycopg`) (all offline) |
 | Live site | https://trade-tracker-nse.onrender.com: Render **free** Web Service `trade-tracker-nse` (id `srv-dc28hlt6e07s73b32rlg`, Ohio), deployed from the branch above. Login: any username plus `TT_PASSWORD` from the service's Environment tab |
 | Other Render service | `ttd-1` (Docker) already existed in the account; untouched |
 | Local copy | Full history Jan 2020 – 2 Dec 2026 in `data/tracker.db` (~570 MB, git-ignored). **The local app is not running now.** Start it with `python -m tt.app` |
@@ -117,7 +117,7 @@ The trade ticket, the chat's `today` answer and the PDF show it. Picks saved bef
 
 - **Live price feed.** NSE's quote API is best effort (403 locally on 14 Dec). A reliable feed means a broker market-data API, which needs the owner's account and usually a daily login. Alerts only fire while the page is open; phone push alerts (for example Telegram) are not built.
 
-- **Free Render tier.** The keep-awake ping (2 Dec) stops the idle sleep, but the disk is still wiped on every restart or deploy. The paper calls are then rebuilt by the catch-up replay; hand-entered data on the live copy ("I bought it", sales, watchlist, capital, chat) is lost. Staying awake uses up to 744 of the account's 750 free hours a month, shared with `ttd-1`. A durable record needs a paid disk or an external store (e.g. a private GitHub repo written with a token the owner creates).
+- **Free Render tier.** The disk is wiped on every restart or deploy. `TT_DATABASE_URL` (free Neon Postgres, `tt/cloud.py`) keeps trades, skips, scans, watchlist, capital and chat; without it hand-entered data is lost. `seed/history.zip` (`tt/history.py`) replaces most of the download. Staying awake uses up to 744 of the account's 750 free hours a month, shared with `ttd-1`. Restart time on Render itself is not measured yet.
 - **Not backtested:** the averaging rule, the quality check and the F&O open-interest context. Demergers are not adjusted.
 - **Survivorship bias:** the backtest uses today's Nifty 500 list. Point-in-time membership could be rebuilt from NSE index-change notices.
 - **Untested at scale:** the optional LLM path (no key configured) and Tier-2 press parsing on many stocks.
@@ -133,7 +133,7 @@ python -m tt.data_sync                # catch up NSE history manually
 ```
 
 ```powershell
-python -m pytest -q                   # 74 tests, offline
+python -m pytest -q                   # 96 tests, offline
 ```
 
 **Refreshing the live site's backtest results:**
@@ -148,5 +148,5 @@ python -m pytest -q                   # 74 tests, offline
 **First:** during market hours, open the Today screen and check whether the live card gets NSE prices on the live site. If it doesn't, type prices or choose a broker feed to add.
 
 1. Run the local app every evening, or leave it running, and paper-trade for 30+ calls before risking money. Then compare live expectancy with the backtest in the Calls tab.
-2. Decide whether the live site's hand-entered data must survive deploys: a paid instance with a disk, or an external store.
+2. Before the first push of the database version: owner runs `python scripts/save_live_copy.py`, then restores that file on the new version (Data & sources). Owner: create the Neon database and set `TT_DATABASE_URL` in Render (steps in README). Refresh `seed/history.zip` every few months.
 3. Check that `ttd-1` is not using free hours, or suspend it, so the keep-awake site stays within Render's 750 hours.

@@ -288,7 +288,8 @@ def check(symbol: str, price: float | None = None) -> dict:
 
 def check_all() -> dict:
     """Live decisions for every planned/open call plus today's pick (for the Today screen)."""
-    syms = [r["symbol"] for r in store.q("SELECT symbol FROM calls WHERE status IN ('planned','open') ORDER BY id")]
+    syms = [r["symbol"] for r in store.q("SELECT symbol FROM calls WHERE status IN ('planned','open') "
+                                         "GROUP BY symbol ORDER BY MIN(id)")]
     sc = signals.latest_scan() or {}
     if sc.get("status") == "pick" and sc.get("pick", {}).get("symbol") not in syms:
         syms.append(sc["pick"]["symbol"])

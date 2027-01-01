@@ -63,7 +63,7 @@ def sync_symbol(symbol: str) -> int:
     return len(rows)
 
 
-def sync_all(symbols: list[str] | None = None, max_age_days: int = 7) -> dict:
+def sync_all(symbols: list[str] | None = None, max_age_days: int = 7, progress=None) -> dict:
     from concurrent.futures import ThreadPoolExecutor
     symbols = symbols or [r["symbol"] for r in store.q("SELECT symbol FROM universe")]
     today = store.now_ist().date()
@@ -73,7 +73,11 @@ def sync_all(symbols: list[str] | None = None, max_age_days: int = 7) -> dict:
         if not last or (today - datetime.fromisoformat(last).date()).days >= max_age_days:
             todo.append(s)
     with ThreadPoolExecutor(max_workers=3) as ex:
-        res = list(ex.map(sync_symbol, todo))
+        res = []
+        for r in ex.map(sync_symbol, todo):
+            res.append(r)
+            if progress:
+                progress(len(res), len(todo))
     return {"symbols": len(todo), "actions": sum(r for r in res if r > 0), "errors": sum(1 for r in res if r < 0)}
 
 

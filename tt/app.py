@@ -11,12 +11,12 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import analysis, chat, data_sync, live, llm, pdf, signals, store, tracker, tradeplan
+from . import analysis, backup, chat, cloud, data_sync, history, live, llm, pdf, signals, store, tracker, tradeplan
 from .config import (DAILY_SCAN_HOUR_IST, DAILY_SCAN_MINUTE_IST, DEFAULT_CAPITAL, REPORTS_DIR, WEB_DIR)
 from .strategies import BY_KEY, CATALOG
 
@@ -27,6 +27,7 @@ log = logging.getLogger("tt.app")
 async def lifespan(app_: FastAPI):
     _start()
     yield
+    cloud.stop()
 
 
 app = FastAPI(title="Trade Tracker", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -49,6 +50,29 @@ async def unhandled_exception(request: Request, exc: Exception):
     log.exception("Unhandled error (ref %s) on %s %s", rid, request.method, request.url.path)
     return JSONResponse({"detail": _friendly_error(exc, rid)},
                         status_code=503 if isinstance(exc, TimeoutError) else 500)
+
+
+@app.middleware("http")
+async def save_entries(request, call_next):
+    """With an outside database (tt/cloud.py): an entry made here is sent there before the page says it is saved."""
+    from starlette.concurrency import run_in_threadpool
+    path = request.url.path
+    if (not cloud.enabled() or request.method not in ("POST", "DELETE") or not path.startswith("/api/")
+            or path.startswith(("/api/run/", "/api/pdf/"))):
+        return await call_next(request)
+    if not cloud.ready():
+        return JSONResponse({"detail": "Your saved trades are still loading, so this was not saved. "
+                                       "Please try again in a minute."}, status_code=503)
+    response = await call_next(request)
+    if response.status_code < 400:
+        try:
+            await run_in_threadpool(cloud.save_now)
+        except cloud.Conflict:
+            return JSONResponse({"detail": "The app was restarting, so this was not saved. "
+                                           "Please reload the page in a minute and enter it again."}, status_code=409)
+        except Exception as e:   # kept here and sent again in the background; the status bar says so
+            log.warning("entry not in the outside database yet: %s", e if isinstance(e, cloud.Unavailable) else type(e).__name__)
+    return response
 
 
 @app.middleware("http")
@@ -75,7 +99,7 @@ async def require_password(request, call_next):
 
 # ---------------------------------------------------------------- background jobs
 _job_lock = threading.Lock()
-JOB: dict = {"name": None, "started": None, "finished": None, "ok": None, "log": [], "result": None}
+JOB: dict = {"name": None, "started": None, "finished": None, "ok": None, "log": [], "result": None, "progress": None}
 
 
 def _run_job(name: str, fn):
@@ -83,7 +107,7 @@ def _run_job(name: str, fn):
         return False
 
     def wrap():
-        JOB.update(name=name, started=store.now_ist().isoformat(), finished=None, ok=None, log=[], result=None)
+        JOB.update(name=name, started=store.now_ist().isoformat(), finished=None, ok=None, log=[], result=None, progress=None)
         try:
             JOB["result"] = fn()
             JOB["ok"] = True
@@ -103,31 +127,65 @@ def _step(msg):
     log.info(msg)
 
 
-def daily_pipeline():
+def _stage(lo: float, hi: float, label: str, unit: str = "", begin: bool = True):
+    """Start one stage of a data job, covering lo..hi percent of the progress bar. Returns tick(done, total).
+    The shares are rough guesses at how long each stage takes on the free server. begin=False: show the stage
+    only from its first tick."""
+    def tick(done: int, total: int):
+        pct = lo + (hi - lo) * (done / total if total else 1)
+        before = (JOB.get("progress") or {}).get("pct", 0)
+        JOB["progress"] = {"pct": round(max(before, min(pct, 100)), 1), "stage": label,   # never moves back
+                           "detail": f"{done} of {total} {unit}" if unit and total else ""}
+    if begin:
+        tick(0, 1)
+        JOB["progress"]["detail"] = ""
+    return tick
+
+
+def daily_pipeline(first_start: bool = False):
+    """Sync, catch up missed sessions, update the trades, scan. `first_start`: the history was just loaded
+    (35% of the bar), so this covers the rest."""
+    cloud.ensure_ready()   # never build on a server that could not load your saved trades
+    if cloud.restore_if_waiting():
+        _step("Restored your backup")
+    a, b, c = (35, 36, 37) if first_start else (0, 15, 25)
     _step("Checking NSE trading calendar and syncing latest files (two-date check)")
+    tick = _stage(a, b, "Downloading the latest NSE prices", "files")
     exp = signals.expected_data_date()
     start = exp - timedelta(days=10)
     last = store.q1("SELECT MAX(data_date) d FROM scans WHERE status IN ('pick','no_trade')")["d"]
     if last and date.fromisoformat(last) < start:  # the app was off for a while: fetch the gap too
         start = max(date.fromisoformat(last) + timedelta(days=1), exp - timedelta(days=100))
-    stats = data_sync.sync_range(start, exp)
+    stats = data_sync.sync_range(start, exp, progress=tick)
     _step(f"Sync: {stats}")
     store.kv_set("last_sync", {"at": store.now_ist().isoformat(), "stats": stats})
     from . import corp_actions
-    _step(f"Corporate actions (splits/bonuses, refreshed weekly): {corp_actions.sync_all(max_age_days=7)}")
+    tick = _stage(b, c, "Checking splits and bonuses", "stocks")
+    _step(f"Corporate actions (splits/bonuses, refreshed weekly): {corp_actions.sync_all(max_age_days=7, progress=tick)}")
     missed = signals.missed_sessions(exp.isoformat())
+    if first_start and not missed and last == exp.isoformat():   # restarted after this session's scan was saved
+        _step(f"Your saved trades and the scan for {last} are loaded; nothing new to do")
+        _stage(100, 100, "Done")
+        return {"status": "loaded", "message": f"Loaded the saved scan for {last}"}
     if missed:
         _step(f"Catching up {len(missed)} session(s) with no scan yet: {', '.join(missed)}")
-        for d in missed:
+        tick = _stage(c, 92, "Rebuilding your trade record, one day at a time", "trading days")
+        for n, d in enumerate(missed):
+            if cloud.restore_waiting():       # between two days nothing is half done: put it back, then start over
+                return daily_pipeline(first_start)
+            tick(n, len(missed))
             tracker.update_all(red_flag_check=False, as_of=d)
             r = signals.run_scan(as_of=d)
             _step(f"{d}: {r.get('message')}")
+    _stage(92 if missed else 30, 95 if missed else 50, "Updating your trades")
     _step("Updating open and planned calls with the new session")
     t = tracker.update_all()
     _step(f"Tracker: {t}")
+    _stage(95 if missed else 50, 99, "Looking for today's pick")
     _step("Running daily scan (regime, gates, ranking, company checks)")
     r = signals.run_scan()
     _step(r.get("message", r.get("status")))
+    _stage(100, 100, "Done")
     return {"status": r.get("status"), "message": r.get("message")}
 
 
@@ -153,11 +211,34 @@ def backtest_job():
 
 
 def bootstrap_job():
-    """First start on an empty server: universe, recent NSE history, corporate actions, then the daily scan."""
-    _step("Fresh server: downloading the Nifty 500 list and recent NSE history (two-date checked)")
-    stats = data_sync.sync_all()
+    """First start on an empty server: your saved trades, the price history that ships with the app, the days
+    after it from NSE, corporate actions, then the daily scan."""
+    if cloud.enabled():
+        _stage(0, 1, "Loading your saved trades")
+        _step("Loading your saved trades from the database")
+        cloud.ensure_ready()
+    try:
+        upto = history.load(progress=_stage(1, 20, "Loading saved price history", "parts"))
+    except Exception as e:   # slower without it, but NSE has the same files
+        log.exception("seed/history.zip could not be used")
+        _step(f"The saved price history could not be used ({type(e).__name__}); downloading it from NSE instead")
+        upto = None
+    if upto:
+        _step(f"Loaded the saved NSE price history up to {upto}")
+        try:
+            data_sync.sync_universe()   # the saved list may be older than NSE's latest change
+        except Exception as e:
+            _step(f"Nifty 500 list not refreshed ({type(e).__name__}); using the saved one")
+    _step("Downloading the NSE files this server does not have yet (two-date checked)")
+    stats = data_sync.sync_all(on_prices=_stage(20 if upto else 0, 25, "Downloading NSE price history", "files"),
+                               on_actions=_stage(25, 35, "Checking splits and bonuses", "stocks", begin=False))
     _step(f"History sync: {stats}")
-    return daily_pipeline()
+    return daily_pipeline(first_start=True)
+
+
+def update_job():
+    """The evening update, or the full setup when this server does not have its price history yet."""
+    return ("daily", daily_pipeline) if history.enough() else ("bootstrap", bootstrap_job)
 
 
 def import_seed():
@@ -174,19 +255,23 @@ def import_seed():
     for k in ("active_strategy", "backtest_winner"):
         if seed.get(k):
             store.kv_set(k, seed[k])
+    if store.kv_get("strategy_choice"):
+        store.kv_set("active_strategy", store.kv_get("strategy_choice"))
     log.info("Imported %d seeded backtests (from %s)", len(seed["backtests"]), seed.get("exported_at"))
 
 
 def scheduler():
     while True:
         try:
+            if cloud.restore_waiting():       # asked for while another job was ending
+                _run_job(*update_job())
             now = store.now_ist()
             exp = signals.expected_data_date(now)
             last = store.q1("SELECT data_date FROM scans WHERE status IN ('pick','no_trade') ORDER BY id DESC LIMIT 1")
-            due = now.time() >= datetime.strptime(f"{DAILY_SCAN_HOUR_IST}:{DAILY_SCAN_MINUTE_IST}", "%H:%M").time() \
+            due = not history.enough() or now.time() >= datetime.strptime(f"{DAILY_SCAN_HOUR_IST}:{DAILY_SCAN_MINUTE_IST}", "%H:%M").time() \
                 or exp < now.date()
             if due and (not last or last["data_date"] < exp.isoformat()):
-                _run_job("daily", daily_pipeline)
+                _run_job(*update_job())
         except Exception as e:
             log.warning("scheduler: %s", e)
         time.sleep(300)
@@ -211,8 +296,9 @@ def _start():
     if os.environ.get("TT_NO_SCHEDULER"):
         return
     import_seed()
-    if not store.q1("SELECT 1 FROM sync_log WHERE kind='bhav' AND status='ok' LIMIT 1"):
-        _run_job("bootstrap", bootstrap_job)  # fresh server: download recent NSE history first
+    cloud.start(busy=_job_lock.locked)   # loads your saved trades before the first page is served
+    if not history.enough():
+        _run_job("bootstrap", bootstrap_job)  # fresh server: saved trades and recent NSE history first
     if not getattr(app.state, "sched", None):
         app.state.sched = threading.Thread(target=scheduler, daemon=True)
         app.state.sched.start()
@@ -231,6 +317,13 @@ class ActionIn(BaseModel):
     qty: int | None = None
     date: str | None = None
     reason: str | None = None
+
+
+class OwnTradeIn(BaseModel):
+    symbol: str
+    price: float
+    qty: int
+    date: str | None = None
 
 
 class ChatIn(BaseModel):
@@ -281,16 +374,16 @@ def status():
         exp = None
     return {"latest_data": latest, "expected_data": exp, "fresh": bool(latest) and latest == exp,
             "last_sync": store.kv_get("last_sync"), "capital": store.kv_get("capital") or DEFAULT_CAPITAL,
-            "active_strategy": signals.active_strategy()[0], "llm": llm.enabled(), "job": JOB,
+            "active_strategy": signals.active_strategy()[0], "llm": llm.enabled(), "job": JOB, "saving": cloud.status(),
             "now_ist": store.now_ist().isoformat(), "universe": store.kv_get("universe_meta")}
 
 
 @app.post("/api/run/{name}")
 def run(name: str):
-    fn = {"daily": daily_pipeline, "backtest": backtest_job}.get(name)
-    if not fn:
+    job = {"daily": update_job(), "backtest": ("backtest", backtest_job)}.get(name)
+    if not job:
         raise HTTPException(404)
-    if not _run_job(name, fn):
+    if not _run_job(*job):
         raise HTTPException(409, "Another job is running")
     return {"started": name}
 
@@ -375,6 +468,39 @@ def calls(status: str | None = None):
                                     - r["entry_price"] * (r["qty"] - r["qty_open"]) - r["charges"], 2)
             r["ret"] = r["last_price"] / r["entry_price"] - 1
     return rows
+
+
+@app.post("/api/calls")
+def add_own_trade(t: OwnTradeIn):
+    """Record a trade the user made at the broker, picked by the app or not."""
+    sym = analysis.resolve_symbol(t.symbol) if t.symbol.strip() else None
+    if not sym:
+        raise HTTPException(404, f"'{t.symbol.strip()}' was not found in NSE data. Use the NSE symbol, such as MCX.")
+    try:
+        out = tracker.add_own(sym, t.price, t.qty, t.date)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not os.environ.get("TT_NO_SCHEDULER"):   # follow it from the buy date to today, in the background
+        threading.Thread(target=_safe_walk, args=(out["id"],), daemon=True).start()
+    return out
+
+
+def _safe_walk(cid: int):
+    try:
+        tracker.update_all(red_flag_check=False, only=cid)
+    except Exception as e:
+        log.warning("first update of call %s failed: %s", cid, e)
+
+
+@app.delete("/api/calls/{cid}")
+def remove_own_trade(cid: int):
+    try:
+        tracker.remove_own(cid)
+    except tracker.CallNotFound as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
 
 
 @app.get("/api/calls/{cid}")
@@ -526,6 +652,7 @@ def set_active(s: StrategyIn):
     if s.key not in BY_KEY:
         raise HTTPException(404)
     store.kv_set("active_strategy", s.key)
+    store.kv_set("strategy_choice", s.key)   # your choice: kept across restarts
     return {"active": s.key}
 
 
@@ -536,6 +663,67 @@ def settings(s: SettingsIn):
             raise HTTPException(400, "capital too small")
         store.kv_set("capital", s.capital)
     return {"capital": store.kv_get("capital") or DEFAULT_CAPITAL}
+
+
+@app.get("/api/backups")
+def backups():
+    return {"enabled": cloud.enabled(), "keep": backup.KEEP, "items": cloud._state["backups"],
+            "error": cloud._state["backup_error"]}
+
+
+def _as_file(doc: dict) -> JSONResponse:
+    name = f"trade-tracker-{doc['made_at'][:10]}.json"
+    return JSONResponse(doc, headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.get("/api/backups/current")
+def backup_current():
+    """Everything you entered, as a file, as of now."""
+    return _as_file(backup.current())
+
+
+def _saved_backup(bid: int) -> dict:
+    if not cloud.enabled():
+        raise HTTPException(404, "no such backup")
+    try:
+        doc = cloud._remote.read_backup(bid)
+    except cloud.Unavailable as e:
+        raise HTTPException(503, f"The backup could not be read: {e}.")
+    if not doc:
+        raise HTTPException(404, "no such backup")
+    return doc
+
+
+@app.get("/api/backups/{bid}")
+def backup_get(bid: int):
+    return _as_file(_saved_backup(bid))
+
+
+def _restore(doc: dict) -> dict:
+    n = backup.counts(doc)
+    if not _job_lock.acquire(blocking=False):   # never swap the trades under a running job
+        cloud.restore_later(doc)
+        return {"status": "waiting", **n}
+    try:
+        cloud.restore(doc)
+    except cloud.Unavailable as e:
+        raise HTTPException(503, f"Not restored: {e}.")
+    finally:
+        _job_lock.release()
+    return {"status": "restored", **n}
+
+
+@app.post("/api/backups/restore")
+def backup_restore_file(doc: dict = Body(...)):
+    try:
+        return _restore(backup.check(doc))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/backups/{bid}/restore")
+def backup_restore(bid: int):
+    return _restore(_saved_backup(bid))
 
 
 @app.get("/api/sources")

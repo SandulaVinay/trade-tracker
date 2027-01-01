@@ -106,7 +106,8 @@ def conn() -> sqlite3.Connection:
 
 
 # columns added after the first release: (table, column, type)
-_ADDED_COLUMNS = [("calls", "skip_reason", "TEXT"), ("calls", "whatif", "TEXT")]
+_ADDED_COLUMNS = [("calls", "skip_reason", "TEXT"), ("calls", "whatif", "TEXT"),
+                  ("calls", "origin", "TEXT")]   # origin "own" = a trade you added yourself
 
 
 def _migrate(c: sqlite3.Connection) -> None:
@@ -122,15 +123,22 @@ _write_lock = threading.RLock()
 
 @contextmanager
 def tx():
-    """Serialised write transaction (downloads run in parallel, writes do not)."""
+    """Serialised write transaction (downloads run in parallel, writes do not). A tx() inside another one
+    joins it: everything is saved together at the end of the outer one, or not at all."""
     c = conn()
     with _write_lock:
+        depth = getattr(_local, "depth", 0)
+        _local.depth = depth + 1
         try:
             yield c
-            c.commit()
-        except Exception:
-            c.rollback()
+            if depth == 0:
+                c.commit()
+        except BaseException:
+            if depth == 0:
+                c.rollback()
             raise
+        finally:
+            _local.depth = depth
 
 
 def checkpoint() -> None:

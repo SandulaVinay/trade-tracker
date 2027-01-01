@@ -66,9 +66,12 @@ The live copy is a regular **free Web Service**. Render's *Blueprint* flow asks 
 | Env vars | `TT_PASSWORD` (Render **Generate**), `PYTHON_VERSION=3.12.10`, `TT_HISTORY_DAYS=560`, `TT_DATA_DIR=/tmp/tt-data` |
 
 **On first start** the server:
-- downloads about 18 months of NSE history (enough for the daily scan), about 11 minutes;
+- with a free database connected (next section), loads your saved trades, skips, watchlist and settings first, within seconds;
+- loads 18 months of NSE history from `seed/history.zip`, which ships with the app, and downloads only the days after it;
 - loads backtest results from `seed/backtests.json` (produced on full local history);
 - rebuilds the paper-trade record by replaying every session since `TT_TRACK_START` (up to 60 sessions), then runs today's scan.
+
+A progress bar on every screen shows the stage and the percentage done. The shares per stage are estimates (`_stage` in `tt/app.py`), so the speed varies. Without the database every session is replayed on each restart, one more per trading day; with it, only the sessions missed since the last save. If setup stops half way, it starts again by itself.
 
 **Keep-awake.** Render sets `RENDER_EXTERNAL_URL`, and the server then pings its own `/healthz` every 10 minutes, so it does not sleep. Pages open at once and the 18:45 scan runs every evening. `TT_KEEPALIVE=0` turns this off.
 
@@ -76,9 +79,30 @@ The live copy is a regular **free Web Service**. Render's *Blueprint* flow asks 
 
 **Free-tier limits:**
 - **750 free instance hours per month, shared by every free service in the Render account.** Staying awake all month uses up to 744 of them. If another free service in the account (such as `ttd-1`) also runs for more than about 6 hours, Render suspends the free services until the next month.
-- The disk is still wiped on every restart or deploy. The server then re-downloads history (about 11 minutes) and replays the paper calls from NSE data. Anything entered by hand on the live copy is lost: "I bought it", "I sold", averaging, watchlist, capital and chat.
+- The disk is still wiped on every restart or deploy. Without the free database below, anything entered by hand on the live copy is lost: "I bought it", "I sold", skips, own trades, averaging, watchlist, capital and chat. The top bar then shows **Not backed up**.
 - Full backtests need full history, so the server refuses to run them. Run them locally, then re-export the seed (see `HANDOFF.md`).
-- For a record that survives deploys, use a paid instance with a disk and point `TT_DATA_DIR` at it.
+- PDFs are not kept across restarts; make them again from the trade.
+
+### Keep your trades when the server restarts (free Neon database)
+
+1. Sign up at [neon.com](https://neon.com) (free plan, no card) and create a project. Region: **AWS US East (Ohio)**, the same place as the Render server.
+2. Press **Connect** in the project and copy the connection string (it starts with `postgresql://`). It contains a password: don't post it in a chat or commit it.
+3. In Render, open the service, then **Environment**, and add `TT_DATABASE_URL` with that string as the value. Save and deploy.
+4. In the app, open **Data & sources** at the bottom of any page. It should say **Saved in your own database**.
+
+How it works (`tt/cloud.py`): SQLite stays the working database. Every change to a trade, skip, scan, watchlist entry, setting or chat message is noted and sent to Neon, before the page confirms it. On an empty disk everything is loaded back before any other work, and nothing is rebuilt while the saved trades can't be loaded. If two copies run at once, as in a deploy, the one that is behind is refused and loads the newer entries. Set the link on one server only. The app connects only when something changed, so the free database can sleep.
+
+### Backups
+
+With the database connected, the server backs up every trade, skip, scan, watchlist entry, chat message and setting by itself (`tt/backup.py`):
+
+- **before an update:** when a newly pushed version starts, before it reads or changes anything;
+- **weekly:** Friday 21:00 IST, after the evening scan, or as soon as the server is next up;
+- **before a restore:** so a restore can be undone.
+
+The newest 3 of each kind are kept in the database. The oldest is deleted only after a new one is stored and has been read back correctly. **Data & sources** lists them with **Download** and **Restore**, and can restore from a file. These backups live in the same Neon project as the data, so download one now and then, or run `python scripts/save_live_copy.py`: it asks for the site's password and saves a copy in `data/backups/` on your computer (newest 3 kept). That script also works on versions from before this feature.
+
+`seed/history.zip` ages: each trading day adds two small downloads to a restart. Refresh it every few months on an up-to-date local copy with `python scripts/export_history.py`, then commit it.
 
 ## Screens
 
@@ -215,6 +239,7 @@ Environment variables:
 | Variable | Purpose |
 |---|---|
 | `TT_PASSWORD` | Enables login (any username) |
+| `TT_DATABASE_URL` | Postgres link that keeps your entries when the disk is wiped (see Deploy) |
 | `TT_DATA_DIR` | Where the SQLite database, price cache and PDFs live (default `data/`) |
 | `TT_HISTORY_DAYS` | Keep only this many days of history (cloud); `0` means full history from 2020 |
 | `PORT`, `TT_HOST` | Server port and host (binds `0.0.0.0` when `PORT` is set) |
@@ -231,9 +256,11 @@ Environment variables:
 tt/         backend (FastAPI app, NSE client, sync, market panel, strategies, backtest,
             signals, trade plan, tracker, company checks, confidence scoring, PDF, chat, LLM)
 web/        single-page frontend (vanilla JS, no build step)
-tests/      test_core.py (calculations) + test_api.py (offline end-to-end API/tracker)
+tests/      test_core.py (calculations), test_api.py (offline end-to-end API/tracker), test_cloud.py (wiped disk, saving)
 seed/       backtests.json: backtest results from full local history, loaded on fresh servers
-scripts/    export_seed.py: re-export seed/backtests.json after running backtests locally
+scripts/    save_live_copy.py: save the live site's trades and skips on this computer
+            export_history.py: refresh seed/history.zip (price history for fast restarts)
+            export_seed.py: re-export seed/backtests.json after running backtests locally
             entry_study.py: compare entry rules (buy at the open vs limit orders vs dips)
 render.yaml documented Render settings
 HANDOFF.md  project status, decisions, open items and next steps
@@ -254,4 +281,4 @@ HANDOFF.md  project status, decisions, open items and next steps
 python -m pytest -q
 ```
 
-74 tests: core calculations (charges, tax, trade-plan levels, expiry, confidence, corporate actions, price cross-check, password gate, synthetic backtest, relative strength, quality check, portfolio caps, live-trade target booking, averaging guard, live check, entry rules, pick explanation, per-stock record, skip reasons and what-if) and offline end-to-end API and tracker flows, including the catch-up of missed sessions. The tests never touch the network or the real database.
+96 tests: core calculations (charges, tax, trade-plan levels, expiry, confidence, corporate actions, price cross-check, password gate, synthetic backtest, relative strength, quality check, portfolio caps, live-trade target booking, averaging guard, live check, entry rules, pick explanation, per-stock record, skip reasons and what-if) and offline end-to-end API and tracker flows, including the catch-up of missed sessions. The tests never touch the network or the real database.

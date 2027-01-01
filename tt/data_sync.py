@@ -106,8 +106,9 @@ def weekdays(start: date, end: date):
         d += timedelta(days=1)
 
 
-def sync_range(start: date, end: date, workers: int = 4, retry_missing_days: int = 5) -> dict:
-    """Download all weekdays in [start, end] not yet loaded. Recent 'missing' days are retried."""
+def sync_range(start: date, end: date, workers: int = 4, retry_missing_days: int = 5, progress=None) -> dict:
+    """Download all weekdays in [start, end] not yet loaded. Recent 'missing' days are retried.
+    progress(done, total) is called after each file."""
     stats = {"ok": 0, "missing": 0, "date_mismatch": 0, "error": 0}
     recent_cut = (end - timedelta(days=retry_missing_days)).isoformat()
     jobs = []
@@ -126,6 +127,8 @@ def sync_range(start: date, end: date, workers: int = 4, retry_missing_days: int
             except Exception as e:  # network etc.
                 stats["error"] += 1
                 log.warning("sync %s %s failed: %s", *futs[fut], e)
+            if progress:
+                progress(i + 1, len(jobs))
             if i % 200 == 0 and i:
                 log.info("sync progress %d/%d %s", i, len(jobs), stats)
     if jobs:
@@ -133,16 +136,16 @@ def sync_range(start: date, end: date, workers: int = 4, retry_missing_days: int
     return stats
 
 
-def sync_all(full: bool = False) -> dict:
+def sync_all(full: bool = False, on_prices=None, on_actions=None) -> dict:
     today = store.now_ist().date()
     if not store.q1("SELECT 1 FROM universe LIMIT 1") or full:
         sync_universe()
     start = date.fromisoformat(HISTORY_START)
     if HISTORY_DAYS:
         start = max(start, today - timedelta(days=HISTORY_DAYS))
-    stats = sync_range(start, today)
+    stats = sync_range(start, today, progress=on_prices)
     from . import corp_actions
-    stats["corporate_actions"] = corp_actions.sync_all()
+    stats["corporate_actions"] = corp_actions.sync_all(progress=on_actions)
     store.kv_set("last_sync", {"at": store.now_ist().isoformat(), "stats": stats})
     return stats
 

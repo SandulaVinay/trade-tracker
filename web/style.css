@@ -389,3 +389,16 @@ fieldset.chips legend { padding: 0; margin-bottom: 6px; }
 .why-chip input:checked + span { background: var(--accent-soft); border-color: var(--accent); color: var(--ink); font-weight: 600; }
 .why-chip input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
 #skipNote { width: 100%; box-sizing: border-box; font: inherit; padding: 8px 10px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--surface); color: var(--ink); }
+
+/* setup progress bar */
+.jobbar { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; }
+.jobbar.hidden { display: none; }
+.jobbar .top { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.jobbar .pc { font-size: 22px; font-weight: 750; font-variant-numeric: tabular-nums; }
+.jobbar .track { height: 14px; border-radius: 7px; background: var(--surface-2); border: 1px solid var(--line); overflow: hidden; margin: 8px 0; }
+.jobbar .fill { height: 100%; background: var(--accent); transition: width .6s ease; }
+@media (prefers-reduced-motion: reduce) { .jobbar .fill { transition: none; } }
+.card p > .dot { display: inline-block; margin-right: 4px; }
+.backup-list { list-style: none; padding: 0; margin: 0; }
+.backup-list li { display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: space-between; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
+a.btn { text-decoration: none; }
