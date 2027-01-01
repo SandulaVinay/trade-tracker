@@ -27,8 +27,8 @@ from datetime import datetime, time
 
 import requests
 
-from . import nse, signals, store
-from .config import (LIVE_PROVIDER, LIVE_QUOTE_TTL_S, LIVE_STALE_S, MAX_POSITION_PCT, RISK_PER_TRADE,
+from . import holdings, nse, signals, store
+from .config import (LIVE_MANY_TTL_S, LIVE_PROVIDER, LIVE_QUOTE_TTL_S, LIVE_STALE_S, MAX_POSITION_PCT, RISK_PER_TRADE,
                      T1_BOOK_FRACTION)
 
 log = logging.getLogger("tt.live")
@@ -110,14 +110,14 @@ FAIL_PAUSE_S = 300   # after NSE refuses a quote, don't ask again for this long 
 _fail: dict = {"until": 0.0, "why": ""}
 
 
-def quote(symbol: str) -> Quote:
+def quote(symbol: str, ttl: float | None = None) -> Quote:
     """Live quote, cached for LIVE_QUOTE_TTL_S seconds per symbol. One attempt, no retries: a refused
     quote pauses live quotes for FAIL_PAUSE_S so the page never waits on NSE."""
     if LIVE_PROVIDER in ("", "off", "none"):
         raise LiveUnavailable("live quotes are switched off (TT_LIVE_PROVIDER=off)")
     with _lock:
         hit = _cache.get(symbol)
-        if hit and _time.time() - hit[0] < LIVE_QUOTE_TTL_S:
+        if hit and _time.time() - hit[0] < (ttl or LIVE_QUOTE_TTL_S):
             return hit[1]
         if _time.time() < _fail["until"]:
             raise LiveUnavailable(_fail["why"])
@@ -148,11 +148,13 @@ def stale(q: Quote, now: datetime | None = None) -> bool:
 
 # ---------------------------------------------------------------- plans
 def find_plan(symbol: str) -> tuple[dict | None, dict | None]:
-    """(plan, call) for a symbol: an active call first, else today's pick from the latest scan."""
-    call = store.q1("SELECT * FROM calls WHERE symbol=? AND status IN ('planned','open') ORDER BY id DESC LIMIT 1",
+    """(plan, call) for a symbol: shares you hold, then another active call, else today's pick."""
+    call = store.q1("SELECT * FROM calls WHERE symbol=? AND status IN ('planned','open') "
+                    "ORDER BY (status='open' AND mode='live') DESC, id DESC LIMIT 1",
                     (symbol,))
     if call:
-        return json.loads(call["plan"]), call
+        plan = json.loads(call["plan"])
+        return (None, None) if plan.get("no_data") else (plan, call)
     sc = signals.latest_scan() or {}
     pick = sc.get("pick") if sc.get("status") == "pick" else None
     if pick and pick.get("symbol") == symbol:
@@ -199,7 +201,7 @@ def decide(plan: dict, q: Quote, call: dict | None = None, state: str = "open") 
         elif not t1_done and plan.get("target1") and px >= plan["target1"]:
             out.update(action="BOOK", title=f"Book Target 1: sell {min(part, call.get('qty_open') or part)} shares",
                        detail=f"Price {_rs(px)} is at or above Target 1 {_rs(plan['target1'])}. Sell a third, then move "
-                              f"your stop to your buy price {_rs(call.get('entry_price'))}. Log it with \"I sold\".")
+                              f"your stop to {_rs(holdings.base_price(call, plan))}. Log it with \"I sold\".")
         elif t1_done and not t2_done and plan.get("target2") and px >= plan["target2"]:
             out.update(action="BOOK", title=f"Book Target 2: sell {min(part, call.get('qty_open') or part)} shares",
                        detail=f"Price {_rs(px)} is at or above Target 2 {_rs(plan['target2'])}. Sell another third "
@@ -247,7 +249,7 @@ def decide(plan: dict, q: Quote, call: dict | None = None, state: str = "open") 
     return out
 
 
-def check(symbol: str, price: float | None = None) -> dict:
+def check(symbol: str, price: float | None = None, ttl: float | None = None) -> dict:
     """Decision for one symbol, with a typed price or the live quote."""
     symbol = symbol.upper().strip()
     plan, call = find_plan(symbol)
@@ -265,7 +267,7 @@ def check(symbol: str, price: float | None = None) -> dict:
         q = Quote(symbol=symbol, last=float(last_close), source="close")
     else:
         try:
-            q = quote(symbol)
+            q = quote(symbol, ttl)
         except LiveUnavailable as e:
             last = (call or {}).get("last_price") or plan.get("signal_close")
             if state == "open" or not last:
@@ -287,14 +289,12 @@ def check(symbol: str, price: float | None = None) -> dict:
 
 
 def check_all() -> dict:
-    """Live decisions for every planned/open call plus today's pick (for the Today screen)."""
-    syms = [r["symbol"] for r in store.q("SELECT symbol FROM calls WHERE status IN ('planned','open') "
-                                         "GROUP BY symbol ORDER BY MIN(id)")]
-    sc = signals.latest_scan() or {}
-    if sc.get("status") == "pick" and sc.get("pick", {}).get("symbol") not in syms:
-        syms.append(sc["pick"]["symbol"])
-    return {"market": market_state(), "at": store.now_ist().isoformat(timespec="seconds"),
-            "items": [check(s) for s in syms]}
+    """Live decisions for the shares you really hold: no paper trades, no pick you have not bought."""
+    rows = store.q("SELECT symbol, plan FROM calls WHERE status='open' AND mode='live' ORDER BY id")
+    syms = list(dict.fromkeys(r["symbol"] for r in rows if not json.loads(r["plan"]).get("no_data")))
+    ttl = LIVE_QUOTE_TTL_S if len(syms) <= 5 else LIVE_MANY_TTL_S    # a long list must not flood NSE
+    return {"market": market_state(), "at": store.now_ist().isoformat(timespec="seconds"), "refresh_s": ttl,
+            "items": [check(s, ttl=ttl) for s in syms]}
 
 
 def chat_text(d: dict) -> str:

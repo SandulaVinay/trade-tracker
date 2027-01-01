@@ -107,7 +107,7 @@ def conn() -> sqlite3.Connection:
 
 # columns added after the first release: (table, column, type)
 _ADDED_COLUMNS = [("calls", "skip_reason", "TEXT"), ("calls", "whatif", "TEXT"),
-                  ("calls", "origin", "TEXT")]   # origin "own" = a trade you added yourself
+                  ("calls", "origin", "TEXT")]   # "own": a trade you added yourself; "holding": see tt/holdings.py
 
 
 def _migrate(c: sqlite3.Connection) -> None:

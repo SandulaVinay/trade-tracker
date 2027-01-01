@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import analysis, backup, chat, cloud, data_sync, history, live, llm, pdf, signals, store, tracker, tradeplan
+from . import analysis, backup, chat, cloud, holdings, data_sync, history, live, llm, pdf, signals, store, tracker, tradeplan
 from .config import (DAILY_SCAN_HOUR_IST, DAILY_SCAN_MINUTE_IST, DEFAULT_CAPITAL, REPORTS_DIR, WEB_DIR)
 from .strategies import BY_KEY, CATALOG
 
@@ -326,6 +326,10 @@ class OwnTradeIn(BaseModel):
     date: str | None = None
 
 
+class HoldingsIn(BaseModel):
+    text: str
+
+
 class ChatIn(BaseModel):
     message: str
 
@@ -430,13 +434,14 @@ def home():
     data_date = reg.get("date") or (sc.get("freshness") or {}).get("expected")
     key, m = signals.active_strategy()
     full = (m or {}).get("full", {})
+    pos = tracker.positions()
     return {
         "status": sc.get("status"), "message": sc.get("message"), "run_at": sc.get("run_at"),
         "data_date": data_date, "next_session": _next_session(data_date) if sc.get("status") == "pick" else None,
         "regime": reg, "pick": sc.get("pick") if sc.get("status") == "pick" else None,
         "checked": sc.get("checked", []), "setups": (sc.get("setups") or [])[:6],
         "portfolio_caps": sc.get("portfolio_caps"), "capital": store.kv_get("capital") or DEFAULT_CAPITAL,
-        "positions": tracker.positions(), "summary": tracker.summary(),
+        "positions": [x for x in pos if x["origin"] != "holding"], "holdings": [x for x in pos if x["origin"] == "holding"], "summary": tracker.summary(),
         "strategy": {"key": key, "name": BY_KEY[key].name if key in BY_KEY else key,
                      "win_rate": full.get("win_rate"), "expectancy": full.get("expectancy"),
                      "cagr": full.get("cagr_after_cost_tax"), "bench_cagr": full.get("bench_cagr")},
@@ -485,7 +490,19 @@ def add_own_trade(t: OwnTradeIn):
     return out
 
 
-def _safe_walk(cid: int):
+@app.post("/api/holdings")
+def add_holdings(h: HoldingsIn):
+    """Shares you already hold, pasted as a list (tt/holdings.py)."""
+    try:
+        out = holdings.add_many(h.text[:20000])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not os.environ.get("TT_NO_SCHEDULER"):   # the first check of each, in the background
+        threading.Thread(target=_safe_walk, args=(None,), daemon=True).start()
+    return {"items": out}
+
+
+def _safe_walk(cid: int | None):
     try:
         tracker.update_all(red_flag_check=False, only=cid)
     except Exception as e:
@@ -551,7 +568,7 @@ def summary():
 @app.get("/api/dashboard")
 def dashboard(from_: str | None = Query(None, alias="from"), to: str | None = None):
     try:
-        return tracker.dashboard(from_, to)
+        return {**tracker.dashboard(from_, to), "holdings": [x for x in tracker.positions() if x["origin"] == "holding"]}
     except ValueError as e:
         raise HTTPException(400, str(e)) from None
 

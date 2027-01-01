@@ -8,7 +8,7 @@ Last updated **14 Dec 2026**. Read this first when picking the project up. For u
 |---|---|
 | Code | Branch `rebuild/quant-trade-tracker`, pushed. Commits `a9b24ef` (rebuild) and `be59c76` (login and Render support), plus this docs commit |
 | Pull requests | PR #1 (rebuild) and the 30 Nov follow-up PR (strategy rules + dashboard redesign) are **merged into `main`**. The branch `rebuild/quant-trade-tracker` is kept because Render deploys from it |
-| Tests | `python -m pytest -q` gives **96 passed** (95 and 1 skipped without `psycopg`) (all offline) |
+| Tests | `python -m pytest -q` gives **107 passed** (106 and 1 skipped without `psycopg`) (all offline) |
 | Live site | https://trade-tracker-nse.onrender.com: Render **free** Web Service `trade-tracker-nse` (id `srv-dc28hlt6e07s73b32rlg`, Ohio), deployed from the branch above. Login: any username plus `TT_PASSWORD` from the service's Environment tab |
 | Other Render service | `ttd-1` (Docker) already existed in the account; untouched |
 | Local copy | Full history Jan 2020 – 2 Dec 2026 in `data/tracker.db` (~570 MB, git-ignored). **The local app is not running now.** Start it with `python -m tt.app` |
@@ -133,7 +133,7 @@ python -m tt.data_sync                # catch up NSE history manually
 ```
 
 ```powershell
-python -m pytest -q                   # 96 tests, offline
+python -m pytest -q                   # 107 tests, offline
 ```
 
 **Refreshing the live site's backtest results:**
@@ -150,3 +150,7 @@ python -m pytest -q                   # 96 tests, offline
 1. Run the local app every evening, or leave it running, and paper-trade for 30+ calls before risking money. Then compare live expectancy with the backtest in the Calls tab.
 2. Before the first push of the database version: owner runs `python scripts/save_live_copy.py`, then restores that file on the new version (Data & sources). Owner: create the Neon database and set `TT_DATABASE_URL` in Render (steps in README). Refresh `seed/history.zip` every few months.
 3. Check that `ttd-1` is not using free hours, or suspend it, so the keep-awake site stays within Render's 750 hours.
+
+## Holdings (1 Jan 2027)
+
+`tt/holdings.py` follows shares bought without a signal (`calls.origin = 'holding'`): levels from the close on the day they are added, one answer each evening, kept out of the record and the 8 places. Entered under My trades -> Add many at once. The owner's own list is in `data/holdings.txt` (git-ignored: keep it out of the repository).

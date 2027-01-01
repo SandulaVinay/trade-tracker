@@ -128,6 +128,7 @@ AVERAGE_MAX_TRANCHES = 1
 # "nse" = NSE quote API (best effort; NSE may refuse it), "off" = typed prices only.
 LIVE_PROVIDER = os.environ.get("TT_LIVE_PROVIDER", "nse").lower()
 LIVE_QUOTE_TTL_S = 20            # reuse a quote for this many seconds
+LIVE_MANY_TTL_S = 120            # the same when you hold more than 5 stocks
 LIVE_STALE_S = 300               # warn when the exchange timestamp is older than this
 
 # ---------------------------------------------------------------- costs & tax (FY 2026-27)

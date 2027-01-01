@@ -46,13 +46,13 @@ def from_older_site(get) -> dict:
                             "kv": [{"key": "capital", "value": json.dumps(capital), "updated_at": None}]})
 
 
-def ask_in_window(site: str) -> str:
+def ask_in_window(site: str, why: str = "used once to read your trades, never stored", button: str = "Save a copy") -> str:
     """Terminals often refuse Ctrl+V for hidden text; a normal text box does not."""
     import tkinter as tk
     root, out = tk.Tk(), []
-    root.title("Trade Tracker: save a copy of the live site")
+    root.title(f"Trade Tracker: {button.lower()}")
     root.attributes("-topmost", True)
-    tk.Label(root, text=f"Password for {site}\n(used once to read your trades, never stored)", padx=20, pady=12).pack()
+    tk.Label(root, text=f"Password for {site}\n({why})", padx=20, pady=12).pack()
     box = tk.Entry(root, show="*", width=42)
     box.pack(padx=20)
     show = tk.BooleanVar()
@@ -62,7 +62,7 @@ def ask_in_window(site: str) -> str:
     def done(*_):
         out.append(box.get().strip())
         root.destroy()
-    tk.Button(root, text="Save a copy", command=done, width=16).pack(pady=(4, 14))
+    tk.Button(root, text=button, command=done, width=max(16, len(button) + 2)).pack(pady=(4, 14))
     root.bind("<Return>", done)
     root.after(200, box.focus_force)
     root.mainloop()
@@ -80,6 +80,11 @@ def main() -> None:
     web = requests.Session()
     web.auth = ("me", ask_in_window(site) if args.window else getpass.getpass(f"Password for {site}: "))
 
+    save(web, site)
+
+
+def save(web: requests.Session, site: str) -> dict:
+    """Write the copy and return it."""
     def get(path):
         r = web.get(site + path, timeout=90)
         if r.status_code == 401:
@@ -104,6 +109,7 @@ def main() -> None:
     print(f"Saved {n['trades']} trades ({n['skips']} skipped by you), {n['watchlist']} watchlist stocks and {n['scans']} scans")
     print("Trades:", ", ".join(f"{c['symbol']} ({c['status']})" for c in doc["tables"]["calls"]) or "none")
     print("File:", path)
+    return doc
 
 
 if __name__ == "__main__":

@@ -479,6 +479,8 @@ function positionCard(p) {
       `Bought <b>${esc(p.qty)}</b> at <b>${rs(p.entry_price)}</b> on ${esc(fmtDate(p.entry_date))}`,
       `Now <b>${rs(p.last_price)}</b> <span class="muted">(${esc(fmtDate(p.last_date, { day: "numeric", month: "short" }))})</span>`,
       `Stop-loss <b>${rs(p.stop)}</b>`,
+      `Targets <b>${rs(p.target1)}</b>${p.t1_done ? " ✓" : ""} and <b>${rs(p.target2)}</b>${p.t2_done ? " ✓" : ""}`,
+      p.signal_fired && p.origin ? `App's buy signal: <b>${esc(fmtDate(p.signal_fired, { day: "numeric", month: "short" }))}</b>` : "",
       isNum(p.sessions_held) ? `Day <b>${p.sessions_held}</b> of ${esc(p.time_exit_day)}` : ""]
     : planned ? [`Buy <b>${esc(p.qty ?? "-")}</b> at <b>${rs(arr(p.buy_zone)[1])}</b> or lower`, `Stop-loss <b>${rs(p.plan_stop)}</b>`, `Picked ${esc(fmtDate(p.signal_date))}`]
     : [p.entry_price ? `Bought at <b>${rs(p.entry_price)}</b>, sold at <b>${rs(p.exit_price)}</b>` : "", esc(p.exit_reason || ""), p.exit_date ? `on ${esc(fmtDate(p.exit_date))}` : ""];
@@ -499,6 +501,64 @@ function positionCard(p) {
       ${steps.slice(1).map((s) => `<div class="t" style="margin-top:8px">${esc(s.title)}</div><div class="d">${esc(rupee(s.detail))}</div>`).join("")}</div></div>` : ""}
     <div class="actions">${buttons}<button type="button" class="btn btn-sm btn-quiet" data-do="details" data-id="${p.id}">Details and history</button></div>
   </div>`;
+}
+
+/** Shares you held before the app followed them (tt/holdings.py): one line of advice each, by the rules. */
+const HOLD_BADGE = { ADD: ["accent", "May buy more"], HOLD: ["good", "Hold"], WATCH: ["", "Wait"], WEAK: ["warn", "Weak"] };
+function holdingState(p) {
+  const act = arr(p.steps).find((s) => s.level === "act"), chk = obj(p.check);
+  if (act && chk.verdict !== "ADD") return { rank: 0, badge: ["bad", "To do"], title: act.title, detail: act.detail };
+  if (p.no_data) return { rank: 5, badge: ["", "Recorded only"], title: "", detail: obj(arr(p.steps)[0]).detail || "" };
+  if (!chk.verdict) return { rank: 4, badge: ["", "Checking…"], title: "", detail: "Its first check is running." };
+  return { rank: { ADD: 1, WEAK: 2, WATCH: 3, HOLD: 4 }[chk.verdict], badge: HOLD_BADGE[chk.verdict], title: chk.title, detail: chk.detail };
+}
+function holdingLevels(p) {
+  if (p.no_data) return "";
+  const next = p.t1_done ? p.target2 : p.target1;
+  return `<dl class="hold-levels"><div><dt>Sell if it falls to</dt><dd class="neg">${rs(p.stop)}</dd></div>
+    <div><dt>${p.t2_done ? "Targets" : "Sell a third at"}</dt><dd class="pos">${p.t2_done ? "both done" : rs(next)}</dd></div>
+    <div class="wide"><dt>Average?</dt><dd>${esc(rupee(obj(p.check).add || "Checked after the next update."))}</dd></div></dl>`;
+}
+function holdingsSection(list) {
+  const rows = arr(list).filter((p) => p.status === "open").map((p) => ({ p, s: holdingState(p) })).sort((a, b) => a.s.rank - b.s.rank || (a.p.pnl || 0) - (b.p.pnl || 0));
+  if (!rows.length) return "";
+  const cost = rows.reduce((t, { p }) => t + (p.entry_price || 0) * (p.qty_open || 0), 0);
+  const now = rows.reduce((t, { p }) => t + (p.last_price || 0) * (p.qty_open || 0), 0);
+  return `<div class="section-title">My own investments (${rows.length})</div>
+    <div class="card"><div class="kpis">
+      <div class="kpi"><div class="l">You paid</div><div class="v">${rs0(cost)}</div></div>
+      <div class="kpi"><div class="l">Worth now</div><div class="v">${rs0(now)}</div></div>
+      <div class="kpi"><div class="l">Profit / loss</div><div class="v ${cls(now - cost)}">${srs(now - cost)}</div><div class="s ${cls(now - cost)}">${cost ? spct(now / cost - 1) : ""}</div></div></div>
+    <ul class="holds">${rows.map(({ p, s }) => `<li>
+      <div class="hold-top"><button type="button" class="hold-sym" data-do="details" data-id="${esc(p.id)}">${esc(p.symbol)}</button><span class="badge ${s.badge[0]}">${esc(s.badge[1])}</span>
+        <span class="hold-pnl ${cls(p.pnl)}">${isNum(p.ret) ? spct(p.ret) : "-"}</span></div>
+      <div class="small muted">${esc(p.qty_open)} shares at ${rs(p.entry_price)}, now ${rs(p.last_price)}</div>
+      <div class="hold-say">${s.title && s.badge[1] !== s.title ? `<b>${esc(s.title)}.</b> ` : ""}${esc(rupee(s.detail))}</div>
+      ${holdingLevels(p)}</li>`).join("")}</ul>
+    <p class="small muted" style="margin:12px 0 0">Rule checks on NSE prices, not personal advice. Levels are measured from the price on the day you added each stock. They aren't backtested for stocks bought without the app's signal.</p></div>`;
+}
+
+function holdingsForm() {
+  showModal(`<h2 style="margin:0 0 6px">Add many at once</h2>
+    <p class="muted small" style="margin:0 0 10px">One stock per line: <b>name, shares, average price</b>. If you know the buy date, add it at the end and the app follows the trade from that day.
+      Sending a list again updates shares and averages; nothing is removed.</p>
+    <form id="hlForm"><label class="field">Your list<textarea class="inp" id="hlText" rows="10" required spellcheck="false" placeholder="TCS 10 3100.50&#10;ITC 25 294.50&#10;INFY 5 1480 2026-12-28"></textarea></label>
+    <div class="actions"><button class="btn btn-primary" type="submit" id="hlGo">Save list</button><button type="button" class="btn" id="hlNo">Cancel</button></div>
+    <div id="hlMsg" class="small neg" role="alert"></div></form>`);
+  $("#hlText").focus();
+  $("#hlNo").onclick = closeModal;
+  $("#hlForm").onsubmit = async (e) => {
+    e.preventDefault();
+    $("#hlGo").disabled = true; $("#hlGo").textContent = "Saving…"; $("#hlMsg").textContent = "";
+    try {
+      const r = arr(obj(await post("/api/holdings", { text: $("#hlText").value })).items);
+      const n = (k) => r.filter((x) => k.includes(x.status)).length;
+      closeModal();
+      toast([n(["added", "trade"]) && `${n(["added", "trade"])} added`, n(["updated"]) && `${n(["updated"])} updated`, n(["unchanged", "tracked"]) && `${n(["unchanged", "tracked"])} already there`].filter(Boolean).join(", "));
+      runLoader(currentTab());
+      [8000, 25000].forEach((t) => setTimeout(() => { if (!modalOpen()) runLoader(currentTab()); }, t));   // the first checks run in the background
+    } catch (er) { if ($("#hlMsg")) { $("#hlMsg").textContent = er.message; $("#hlGo").disabled = false; $("#hlGo").textContent = "Save list"; } }
+  };
 }
 
 function bindPositionActions(el, rows) {
@@ -640,12 +700,14 @@ loaders.today = async function () {
 
   // to-do list
   const todo = [];
+  const mine = arr(h.holdings);
   if (pick) todo.push(["act", pick.symbol, `Buy on ${fmtDate(h.next_session)}`, "New trade. Follow the 4 steps on the ticket below."]);
   active.filter((p) => !(pick && p.symbol === pick.symbol && p.status === "planned")).forEach((p) => {
     const steps = arr(p.steps);
     if (p.status === "planned") steps.forEach((s) => todo.push([s.level, p.symbol, s.title, s.detail]));
     else steps.filter((s) => s.level !== "wait").forEach((s) => todo.push([s.level, p.symbol, s.title, s.detail]));
   });
+  mine.forEach((p) => arr(p.steps).filter((s) => s.level === "act").forEach((s) => todo.push([s.level, p.symbol, s.title, s.detail])));
   const quiet = active.filter((p) => p.status === "open" && !arr(p.steps).some((s) => s.level !== "wait")).map((p) => p.symbol);
   html += `<div class="card"><h2>What to do</h2>
     ${todo.length ? `<ul class="todo">${todo.map(([lv, who, t, d]) => `<li><span class="mark ${lv}"></span><div><div class="t"><span class="who">${esc(who)}</span> · ${esc(t)}</div><div class="d">${esc(rupee(d))}</div></div></li>`).join("")}</ul>` : ""}
@@ -676,6 +738,8 @@ loaders.today = async function () {
   html += cards.length ? cards.map(positionCard).join("")
     : `<div class="card empty"><b>${planned ? "No other trades" : "No trades yet"}</b>${planned ? "Today's pick is above." : "When the scan finds a pick, it appears above. Paper trades are tracked automatically."}</div>`;
 
+  html += holdingsSection(mine);
+
   // record
   const closed = sum.closed || 0;
   html += `<div class="card"><div class="spread"><div><h2>Paper record</h2>
@@ -692,7 +756,7 @@ loaders.today = async function () {
   const cp = $("#copyOrder"); if (cp) cp.onclick = () => copyText(orderText(pick, h.next_session));
   const su = $("#staleUpd"); if (su) su.onclick = () => runJob("daily");
   $("#toResults").onclick = () => showTab("results");
-  bindPositionActions(el, positions);
+  bindPositionActions(el, positions.concat(mine));
   bindAnalyse(el);
   liveRefresh();
 };
@@ -762,18 +826,39 @@ async function liveRefresh() {
   const open = res.market === "open", pre = res.market === "pre-open";
   if (!items.length) { box.innerHTML = ""; return; }
   // don't wipe a price the user is typing
-  if (box.contains(document.activeElement) && document.activeElement.tagName === "INPUT") {
+  if (box.contains(document.activeElement) && ["INPUT", "SELECT"].includes(document.activeElement.tagName)) {
     liveTimer = setTimeout(liveRefresh, 30000);
     return;
   }
   const canAsk = "Notification" in window && Notification.permission === "default";
+  const hold = items.filter((d) => d.action === "HOLD"), none = items.filter((d) => d.action === "NOPRICE");
+  const act = items.filter((d) => !["HOLD", "NOPRICE"].includes(d.action));
+  const every = res.refresh_s > 60 ? `${Math.round(res.refresh_s / 60)} minutes` : "30 seconds";
   box.innerHTML = `<div class="card live">
     <div class="spread"><div><h2>${open ? "Live check" : pre ? "Pre-open check" : "Live check (market closed)"}</h2>
-      <p class="small muted" style="margin:0">${open ? `Updates every 30 seconds · ${esc(fmtTime(res.at))}.` : pre ? "Opens at 9:15. Prices are indicative." : "Market hours are 9:15–3:30 on trading days. Plan your order now."} Rules only: it can't tell where the price goes next.</p></div>
+      <p class="small muted" style="margin:0">Only the shares you hold. ${open ? `Prices update about every ${every} · ${esc(fmtTime(res.at))}.` : pre ? "Opens at 9:15. Prices are indicative." : "Shown at the last close. Market hours are 9:15–3:30 on trading days."} Rules only: it can't tell where the price goes next.</p></div>
       ${canAsk ? `<button type="button" class="btn btn-sm" id="liveAlerts">Turn on alerts</button>` : ""}</div>
-    <ul class="live-list">${items.map(liveItem).join("")}</ul></div>`;
+    <ul class="live-list" id="liveTop">${act.map(liveItem).join("")}</ul>
+    ${none.length ? `<p class="small" style="margin:10px 0 0"><b>No live price for ${esc(none.map((d) => d.symbol).join(", "))}.</b> NSE didn't answer. Type the price from your broker app below.</p>` : ""}
+    ${hold.length ? `<div class="small muted" style="margin:12px 0 4px">${act.length || none.length ? "The others: hold" : "Hold all: nothing to do"}</div>
+      <ul class="live-rows">${hold.map((d) => { const next = isNum(d.target1) && d.price < d.target1 ? d.target1 : d.target2;
+        return `<li><b>${esc(d.symbol)}</b><span>${rs(d.price)}</span><span class="muted">sell at <b class="neg">${rs(d.stop)}</b></span><span class="muted">target <b class="pos">${rs(next)}</b></span></li>`; }).join("")}</ul>` : ""}
+    <ul class="live-list" id="liveTyped"></ul>
+    <form class="live-price" id="liveOne"><label class="small muted" for="loSym">Check a price yourself</label>
+      <select id="loSym" class="inp" aria-label="Stock">${items.map((d) => `<option>${esc(d.symbol)}</option>`).join("")}</select>
+      <input id="loPx" inputmode="decimal" autocomplete="off" placeholder="Price now" aria-label="Price in your broker app"><button type="submit" class="btn btn-sm">Check</button></form></div>`;
   items.forEach(liveNotify);
-  bindLiveForms(box);
+  bindLiveForms($("#liveTop"));
+  $("#liveOne").onsubmit = async (e) => {
+    e.preventDefault();
+    const v = parseFloat($("#loPx").value.replace(/[₹,\s]/g, "")), sym = $("#loSym").value;
+    if (!(v > 0)) { toast("Type the price you see, for example 812"); return; }
+    try {
+      $("#liveTyped").innerHTML = liveItem(obj(await api(`/api/live/${encodeURIComponent(sym)}?price=${v}`)));
+      bindLiveForms($("#liveTyped"));
+      $("#loPx").value = "";
+    } catch (err) { toast(err.message); }
+  };
   const al = $("#liveAlerts");
   if (al) al.onclick = async () => { try { await Notification.requestPermission(); } catch (e) {} liveRefresh(); };
   if ((open || pre) && document.visibilityState === "visible") liveTimer = setTimeout(liveRefresh, 30000);
@@ -838,21 +923,24 @@ async function openCall(id) {
       <div class="kpi"><div class="l">Stop-loss</div><div class="v neg">${rs(c.stop)}</div></div>
       <div class="kpi"><div class="l">Profit / loss</div><div class="v ${cls(pnl)}">${isNum(pnl) ? srs(pnl) : "-"}</div><div class="s ${cls(ret)}">${isNum(ret) ? spct(ret) : "after charges"}</div></div>
     </div>
-    ${open || planned ? ladder({ stop: c.stop, zone: planned ? plan.buy_zone : null, entry: open ? c.entry_price : null, t1: plan.target1, t2: plan.target2, now: open ? c.last_price : null }) : ""}
+    ${open || planned ? ladder({ stop: c.stop, zone: planned ? plan.buy_zone : null, entry: open && c.origin !== "holding" ? c.entry_price : null, t1: plan.target1, t2: plan.target2, now: open ? c.last_price : null }) : ""}
+    ${open && c.origin === "holding" ? (() => { let chk = null; try { chk = JSON.parse(c.notes).check; } catch (e) {}
+      return chk ? `<div class="nextstep"><div><div class="t">${esc(chk.title)}</div><div class="d">${esc(rupee(chk.detail))}</div><div class="t" style="margin-top:8px">Average?</div><div class="d">${esc(rupee(chk.add))}</div></div></div>`
+        : plan.no_data ? `<div class="nextstep"><div><div class="t">Recorded only</div><div class="d">${esc(plan.no_data_reason)}</div></div></div>` : ""; })() : ""}
     <div class="actions">
       ${planned ? `<button type="button" class="btn btn-good" data-c="bought">I bought it</button><button type="button" class="btn btn-danger" data-c="skip">Skip</button>` : ""}
       ${open ? `<button type="button" class="btn" data-c="sold">I sold</button>` : ""}
       ${open && c.average_ok ? `<button type="button" class="btn" data-c="average">I added more</button>` : ""}
       ${open && c.mode !== "live" ? `<button type="button" class="btn btn-quiet" data-c="live" title="Stop simulating; you'll log real fills">I hold this for real</button>` : ""}
-      <button type="button" class="btn btn-quiet" id="cPdf">Download PDF</button>
-      ${c.origin === "own" ? `<button type="button" class="btn btn-quiet" id="cRemove" data-id="${esc(c.id)}">Remove (added by mistake)</button>` : ""}
+      ${plan.no_data ? "" : `<button type="button" class="btn btn-quiet" id="cPdf">Download PDF</button>`}
+      ${c.origin ? `<button type="button" class="btn btn-quiet" id="cRemove" data-id="${esc(c.id)}">Remove (added by mistake)</button>` : ""}
     </div>
     ${c.status === "cancelled" && c.skip_reason ? (() => { const w = whatIf(c.whatif); return `<div class="banner ${w.tone === "pos" ? "warn" : w.tone === "neg" ? "good" : ""}" style="margin-top:14px"><div class="ico">?</div><div>
       <b>You skipped it: ${esc(c.skip_reason)}</b><p>${esc(w.text)}</p>
       ${w.tone ? `<p class="small">${w.tone === "pos" ? "Skipping cost you this profit." : "Skipping saved you this loss."}${w.settled ? "" : " Not final yet."}</p>` : ""}</div></div>`; })() : ""}
     <h3 style="margin-top:20px">History</h3>
     ${events.length ? `<ul class="timeline">${events.map((e) => `<li class="${evKind(e.kind)}"><div class="dt">${esc(fmtDate(e.date))}</div>${esc(rupee(e.message))}</li>`).join("")}</ul>` : `<p class="muted">No events yet.</p>`}
-    <details class="more"><summary>Original trade plan</summary>${ticket(plan, { mode: "ref", verdict: { verdict: "INFO" } })}</details>`);
+    ${plan.no_data ? "" : `<details class="more"><summary>Original trade plan</summary>${ticket(plan, { mode: "ref", verdict: { verdict: "INFO" } })}</details>`}`);
   $$("[data-c]").forEach((b) => (b.onclick = async () => {
     if (b.dataset.c === "live") {
       try { await post(`/api/calls/${c.id}/action`, { action: "live" }); toast("Marked as a real-money trade"); openCall(c.id); runLoader(currentTab()); }
@@ -901,7 +989,7 @@ loaders.trades = async function () {
   const d = obj(await api("/api/dashboard" + (q.toString() ? "?" + q : "")));
   const rows = arr(d.calls);
   const seg = [["all", "All"], ["30", "30 days"], ["7", "7 days"], ["today", "Today"]];
-  el.innerHTML = `<div class="spread"><h1 class="page-title">My trades</h1><button type="button" class="btn btn-primary" id="addOwn">Add my own trade</button></div>
+  el.innerHTML = `<div class="spread"><h1 class="page-title">My trades</h1><div class="row"><button type="button" class="btn btn-primary" id="addOwn">Add my own trade</button><button type="button" class="btn" id="addMany">Add many at once</button></div></div>
     <p class="lead">Every pick the app has made, plus trades you added. Tap a trade for its full history.</p>
     <div class="row" style="margin-bottom:14px"><div class="seg" role="group" aria-label="Date range">
       ${seg.map(([k, l]) => `<button type="button" data-range="${k}" class="${tradesRange.key === k ? "on" : ""}" aria-pressed="${tradesRange.key === k}">${l}</button>`).join("")}</div>
@@ -918,15 +1006,18 @@ loaders.trades = async function () {
         return `<div class="kpi"><div class="l">Skipped by you</div><div class="v">${sk.length}</div><div class="s">${w.length ? `if taken: <span class="${cls(tot)}">${srs(tot)}</span>` : "results after the next close"}</div></div>`; })()}
     </div>
     ${rows.length ? `<div class="tablewrap"><table><thead><tr><th>Stock</th><th>Status</th><th>Picked</th><th class="n">Bought at</th><th class="n">Shares</th><th class="n">Result</th><th>Note</th></tr></thead><tbody>
-      ${rows.map((r) => `<tr class="click" data-call="${esc(r.id)}" tabindex="0"><td class="cell-sym"><b>${esc(r.symbol)}</b><span>${r.origin === "own" ? "added by you" : "#" + esc(r.id)}</span></td>
+      ${rows.map((r) => `<tr class="click" data-call="${esc(r.id)}" tabindex="0"><td class="cell-sym"><b>${esc(r.symbol)}</b><span>${r.origin ? "added by you" : "#" + esc(r.id)}</span></td>
         <td>${statusBadge(r.status)}</td><td>${esc(fmtDate(r.signal_date, { day: "numeric", month: "short" }))}</td>
         <td class="n">${rs(r.entry_price)}</td><td class="n">${esc(r.qty ?? "-")}</td>
         ${r.status === "cancelled" && r.skip_reason ? (() => { const w = whatIf(r.whatif); return `<td class="n"><span class="small muted">if taken</span><br><span class="${w.tone}">${esc(w.short)}</span></td>
         <td class="small muted">${esc(r.skip_reason ? "Skipped: " + r.skip_reason : "Skipped")}</td></tr>`; })()
         : `<td class="n ${cls(r.ret)}">${isNum(r.pnl) ? srs(r.pnl) + "<br>" : ""}<span class="small">${isNum(r.ret) ? spct(r.ret) : "-"}</span></td>
         <td class="small muted">${esc(r.exit_reason || (r.status === "open" ? "Now " + rs(r.last_price) : ""))}</td></tr>`}`).join("")}</tbody></table></div>`
-      : `<div class="card empty"><b>No trades in this range</b>Picks from the daily scan appear here.</div>`}`;
+      : `<div class="card empty"><b>No trades in this range</b>Picks from the daily scan appear here.</div>`}
+    ${holdingsSection(d.holdings)}`;
   $("#addOwn").onclick = ownTradeForm;
+  $("#addMany").onclick = holdingsForm;
+  bindPositionActions(el, arr(d.holdings));
   $$("[data-range]", el).forEach((b) => (b.onclick = () => {
     const today = istToday(), k = b.dataset.range;
     tradesRange = { key: k, ...({ today: { from: today, to: today }, 7: { from: shiftIso(today, 6), to: today },
@@ -1134,7 +1225,7 @@ loaders.chat = async function () {
 };
 const SLASH_COMMANDS = [
   ["/today", "Today's pick, or why there is none"],
-  ["/live", "Live check: buy now, wait or skip, for the pick and your trades"],
+  ["/live", "Live check for the shares you hold"],
   ["/skipped", "Your skipped trades: did skipping save or cost you money?"],
   ["/SYMBOL now", "Live check for one stock, e.g. ABDL now"],
   ["/SYMBOL PRICE", "Check a price you see, e.g. ABDL 812"],

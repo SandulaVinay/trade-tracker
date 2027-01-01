@@ -32,7 +32,7 @@ import pandas as pd  # noqa: E402
 import requests  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from tt import costs, llm, news, nse, signals, store, tracker, tradeplan  # noqa: E402
+from tt import costs, holdings, live, llm, news, nse, signals, store, strategies, tracker, tradeplan  # noqa: E402
 from tt import pdf as pdfmod  # noqa: E402
 from tt.app import app  # noqa: E402
 from tt.confidence import Fact  # noqa: E402
@@ -672,7 +672,7 @@ def test_live_check_endpoints_and_chat(api, monkeypatch):
         assert d["action"] == "NOPRICE" and "Type the price" in d["detail"]
         assert api.get("/api/live/ZZZZ", params={"price": 10}).json()["action"] == "NONE"
         res = api.get("/api/live").json()
-        assert res["market"] == "open" and "BBB" in [x["symbol"] for x in res["items"]]
+        assert res["market"] == "open" and "BBB" not in [x["symbol"] for x in res["items"]]   # not bought: not listed
         out = _chat(api, f"BBB {hi - 1}")["text"]
         assert out.startswith("Buy ") and "price you typed" in out
         # market closed and no live quote: plan the next open from the last close
@@ -897,3 +897,123 @@ def test_half_saved_day_is_rolled_back():
             store.kv_set("half", 1)      # a transaction inside another one
             raise RuntimeError("stopped here")
     assert store.kv_get("half") is None
+
+
+# ---------------------------------------------------------------- shares you already hold (tt/holdings.py)
+def _hold(sym):
+    return store.q1("SELECT * FROM calls WHERE symbol=? AND origin='holding' ORDER BY id DESC LIMIT 1", (sym,))
+
+
+def test_holdings_list_is_checked_before_anything_is_saved(api):
+    before = store.q1("SELECT COUNT(*) n FROM calls")["n"]
+    for text, why in (("", "at least one"), ("DDD 5", "Line 1"), ("CCC 5 300\nDDD x 10", "Line 2"), ("DDD 1.5 10", "whole number"),
+                      ("DDD 5 0", "more than 0"), ("DDD 5 nan", "more than 0"), ("DDD 5 10\nddd 5 10", "already on line 1"), ("DDD 5 10 soon", "buy date"),
+                      ("CCC 5 300\nNOSUCH 5 10", "NOSUCH"), ("CCC 5 300\nDDD 5 10 2099-01-01", "future")):
+        r = api.post("/api/holdings", json={"text": text})
+        assert r.status_code == 400 and why in r.json()["detail"], (text, r.text)
+    assert store.q1("SELECT COUNT(*) n FROM calls")["n"] == before
+    rows = holdings.parse('"TCS",1250,20.05\nABC 1,250 ₹2,408.50\nX 5 10 2026-12-28\nY 5 10 9.5')
+    assert [(r["symbol"], r["qty"], r["price"], r["date"], r["last"]) for r in rows] == [
+        ("TCS", 1250, 20.05, None, None), ("ABC", 1250, 2408.5, None, None), ("X", 5, 10, "2026-12-28", None), ("Y", 5, 10, None, 9.5)]
+
+
+def test_holding_below_its_buy_price(api):
+    """Bought at 3x today's price: levels come from today's close, and it stays out of the app's own record."""
+    close = store.q1("SELECT close FROM prices WHERE symbol='CCC' ORDER BY date DESC LIMIT 1")["close"]
+    tracker.update_all(red_flag_check=False)
+    dash, summ = api.get("/api/dashboard").json(), api.get("/api/summary").json()
+    caps = signals.portfolio_caps("2099-01-01", pd.Series(dtype=str))["open_or_planned"]
+    r = api.post("/api/holdings", json={"text": f"CCC 9 {close * 3}\nBSEONLY 10 60.5 55.25"})
+    assert r.status_code == 200 and [x["status"] for x in r.json()["items"]] == ["added", "added"], r.text
+    try:
+        c, plan = _hold("CCC"), json.loads(_hold("CCC")["plan"])
+        assert c["stop"] < close < plan["target1"] < plan["target2"] < c["entry_price"] and plan["signal_close"] == close
+        tracker.update_all(red_flag_check=False)
+        home = api.get("/api/home").json()
+        assert not {"CCC", "BSEONLY"} & {p["symbol"] for p in home["positions"] if p["origin"] == "holding"}
+        h = {p["symbol"]: p for p in home["holdings"]}
+        assert h["CCC"]["check"]["verdict"] in ("HOLD", "WATCH", "WEAK", "ADD") and h["CCC"]["check"]["add"] and h["CCC"]["steps"]
+        assert h["BSEONLY"]["no_data"] and h["BSEONLY"]["stop"] is None and h["BSEONLY"]["last_price"] == 55.25
+        assert api.get("/api/summary").json() == summ
+        after = api.get("/api/dashboard").json()
+        assert {k: v for k, v in after.items() if k != "holdings"} == {k: v for k, v in dash.items() if k != "holdings"}
+        assert signals.portfolio_caps("2099-01-01", pd.Series(dtype=str))["open_or_planned"] == caps
+        assert live.check("BSEONLY")["action"] == "NONE" and live.check("CCC")["call_id"] == c["id"]
+        listed = [x["symbol"] for x in live.check_all()["items"]]          # real money only, and only what has levels
+        real = {r["symbol"] for r in store.q("SELECT symbol FROM calls WHERE status='open' AND mode='live'")} - {"BSEONLY"}
+        assert "CCC" in listed and len(listed) == len(set(listed)) and set(listed) == real
+        assert api.get(f"/api/calls/{c['id']}").status_code == api.get(f"/api/calls/{_hold('BSEONLY')['id']}").status_code == 200
+        if not h["CCC"]["check"]["average_ok"]:
+            bad = api.post(f"/api/calls/{c['id']}/action", json={"action": "average", "price": close, "qty": 1})
+            assert bad.status_code == 400 and bad.json()["detail"] == h["CCC"]["check"]["add"]
+
+        # the list again: nothing twice; new numbers replace the old ones
+        again = lambda t: [x["status"] for x in api.post("/api/holdings", json={"text": t}).json()["items"]]  # noqa: E731
+        assert again(f"CCC 9 {close * 3}\nBSEONLY 10 60.5 55.25") == ["unchanged", "unchanged"]
+        assert again(f"CCC 12 {close * 2}\nBSEONLY 10 60.5 80") == ["updated", "updated"]
+        assert (_hold("CCC")["qty_open"], _hold("CCC")["entry_price"]) == (12, close * 2) and _hold("BSEONLY")["last_price"] == 80
+
+        # Target 1: a third is sold, and the stop goes to where the levels started, not to the far higher buy price
+        add_session({"CCC": (close, plan["target1"] + 1, close, plan["target1"])})
+        tracker.update_all(red_flag_check=False)
+        p = next(x for x in api.get("/api/home").json()["holdings"] if x["symbol"] == "CCC")
+        assert p["steps"][0]["level"] == "act" and f"Rs {close:.2f}" in p["steps"][0]["detail"] and "buy price" not in p["steps"][0]["detail"]
+        api.post(f"/api/calls/{c['id']}/action", json={"action": "sell", "price": plan["target1"], "qty": 4})
+        assert _hold("CCC")["t1_done"] == 1 and close <= _hold("CCC")["stop"] < plan["target1"]
+        # falls through the stop: it says sell, and does not sell by itself
+        stop = _hold("CCC")["stop"]
+        add_session({"CCC": (stop + 1, stop + 1, stop - 3, stop - 2)})
+        tracker.update_all(red_flag_check=False)
+        p = next(x for x in api.get("/api/home").json()["holdings"] if x["symbol"] == "CCC")
+        assert "sell" in p["steps"][0]["title"].lower() and p["status"] == "open" and p["qty_open"] == 8
+    finally:
+        for s in ("CCC", "BSEONLY"):
+            api.delete(f"/api/calls/{_hold(s)['id']}")
+    assert not _hold("CCC") and not _hold("BSEONLY")
+
+
+@pytest.mark.parametrize("close,s50,s200,hi,turn,verdict,word", [
+    (100, 110, 120, 200, 50, "WEAK", "200-day average"), (130, 110, 120, 200, 50, "WATCH", "Not yet"),
+    (130, 125, 120, 200, 50, "HOLD", "52-week high"), (130, 125, 120, 135, 50, "HOLD", "buy signal"),
+    (130, 125, 120, 135, 2, "HOLD", "crore"), (20, 25, 30, 90, 50, "WEAK", "cheap"), (100, None, None, None, 50, "WATCH", "too short"),
+    (6000, 5500, 5000, 6100, 50, "HOLD", "most for one stock")])
+def test_holding_answers(monkeypatch, close, s50, s200, hi, turn, verdict, word):
+    row = {"close": close, "atr": 3.0, "sma20": close, "sma50": s50, "sma200": s200, "hi252": hi, "med_turnover": turn}
+    monkeypatch.setattr(signals, "_row", lambda p, s: row)
+    monkeypatch.setattr(signals, "active_strategy", lambda: ("S3", {}))
+    fired = []
+    monkeypatch.setattr(strategies, "signals", lambda s, p: (pd.DataFrame({"X": [bool(fired)]}), None))
+    panel = type("P", (), {"dates": pd.DatetimeIndex(["2026-10-30"])})
+    call = {"qty": 10, "qty_open": 10, "averaged": 0}
+    a = holdings.assess(panel, "X", call, {}, "ON")
+    assert a["verdict"] == verdict and word in a["add"] and not a["average_ok"]
+    fired.append(1)                                    # the app's buy signal on it: the one time it says buy more
+    b = holdings.assess(panel, "X", call, {}, "ON")
+    if verdict == "HOLD" and close == 130:
+        assert b["verdict"] == "ADD" and b["average_ok"] and 0 < b["max_add"] <= 10
+        assert holdings.assess(panel, "X", {**call, "averaged": 1}, {}, "ON")["verdict"] == "HOLD"     # once only
+        assert holdings.assess(panel, "X", call, {}, "OFF")["verdict"] == "HOLD"                       # not in a falling market
+    if close == 6000:
+        assert b["verdict"] == "HOLD" and not b["average_ok"]                                          # already too big
+
+
+def test_split_does_not_look_like_a_crash(api):
+    close = store.q1("SELECT close FROM prices WHERE symbol='CCC' ORDER BY date DESC LIMIT 1")["close"]
+    now = datetime.fromisoformat(_last_session()).replace(hour=19, tzinfo=config.IST)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(store, "now_ist", lambda: now)
+        api.post("/api/holdings", json={"text": f"CCC 10 {close}"})
+        old = _hold("CCC")
+        d = add_session({"CCC": (close / 2, close / 2, close / 2, close / 2)})
+        with store.tx() as c:
+            c.execute("INSERT INTO corp_actions VALUES ('CCC',?,'Bonus 1:1',0.5,'u','x')", (d,))
+        try:
+            tracker.update_all(red_flag_check=False)
+            tracker.update_all(red_flag_check=False)   # once only
+            new = _hold("CCC")
+            assert (new["qty_open"], new["qty"]) == (20, 20) and abs(new["entry_price"] - close / 2) < 0.01
+            assert abs(new["stop"] - old["stop"] / 2) < 0.01 and "alert" not in _event_kinds(new["id"])
+        finally:
+            with store.tx() as c:
+                c.execute("DELETE FROM corp_actions WHERE symbol='CCC' AND ex_date=?", (d,))
+            api.delete(f"/api/calls/{old['id']}")

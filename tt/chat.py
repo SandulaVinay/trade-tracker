@@ -10,7 +10,7 @@ HELP = """Things you can ask (commands work with or without a leading "/", and "
 - "today" or "pick" - today's pick (or why there is none)
 - "ABDL now" or "buy ABDL?" - live check in market hours: buy now, wait, or skip, by the plan's rules
 - "ABDL 812" - the same check for a price you see in your broker app
-- "live" - live check for today's pick and all your trades
+- "live" - live check for the shares you hold
 - "TCS", "analyse TCS" / "check Tata Motors" - full trade-setup verdict for any NSE stock
 - "pdf TCS" or "pdf today" - generate a PDF report with sources
 - "holdings" / "open calls" - open and planned calls
@@ -197,6 +197,10 @@ def _route(m: str) -> dict:
                                   f"stop {r['stop']} last {r['last_price'] or '-'}" for r in rows)}
     if low in ("average", "to average", "averaging"):
         rows = tracker.to_average()
+        mine = [f"{p['symbol']}: {p['check']['add']}" for p in tracker.positions() if p["check"] and p["status"] == "open"]
+        if mine:
+            return {"text": "\n".join([f"#{r['id']} {r['symbol']}: {r['cause']} -> " + ("one tranche allowed" if r["average_ok"] else "do not average")
+                                       for r in rows] + mine)}
         if not rows:
             return {"text": "No open position is more than 5% below entry."}
         return {"text": "\n".join(f"#{r['id']} {r['symbol']}: {r['cause']} -> "
@@ -259,7 +263,7 @@ def _live_route(low: str) -> dict | None:
     if low in ("live", "now", "live check"):
         res = live.check_all()
         if not res["items"]:
-            return {"text": "No pick or open trade to check right now."}
+            return {"text": "You hold no shares to check. For a pick you have not bought yet, type its name and price, e.g. ABDL 812."}
         return {"text": "\n\n".join(live.chat_text(d) for d in res["items"]), "live": res}
     for pat in _LIVE_PATTERNS:
         mm = pat.match(low)

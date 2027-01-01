@@ -65,7 +65,8 @@ def sync_symbol(symbol: str) -> int:
 
 def sync_all(symbols: list[str] | None = None, max_age_days: int = 7, progress=None) -> dict:
     from concurrent.futures import ThreadPoolExecutor
-    symbols = symbols or [r["symbol"] for r in store.q("SELECT symbol FROM universe")]
+    symbols = symbols or [r["symbol"] for r in store.q(   # and your own shares outside the Nifty 500
+        "SELECT symbol FROM universe UNION SELECT symbol FROM calls WHERE origin IS NOT NULL AND status='open'")]
     today = store.now_ist().date()
     todo = []
     for s in symbols:

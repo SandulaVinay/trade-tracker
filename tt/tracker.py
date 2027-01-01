@@ -16,7 +16,7 @@ from datetime import date, timedelta
 import numpy as np
 import pandas as pd
 
-from . import costs, news, store, tradeplan
+from . import costs, holdings, news, store, tradeplan
 from .config import TIME_EXIT_DAYS, TRAIL_ATR, T1_BOOK_FRACTION, MAX_POSITION_PCT
 from .market import compute_indicators, load_panel, regime_series
 
@@ -274,8 +274,25 @@ def _update_all(red_flag_check: bool, as_of: str | None, only: int | None) -> di
     reg = regime_series(p)
     dates = [str(x.date()) for x in p.dates]
     update_skipped(p, reg, skipped)
+    main, held = (p, reg, dates), None
+    # your own holdings and trades can be outside the Nifty 500; they get a panel of their own, so that they do
+    # not count in the market breadth
+    extra = sorted({c["symbol"] for c in calls if (c["origin"] == "holding" or c["symbol"] not in p.close.columns)})
+    if extra:
+        try:
+            hp = load_panel(symbols=extra, start=start, end=as_of)
+            compute_indicators(hp)
+            held = (hp, reg.reindex(hp.dates).ffill(), [str(x.date()) for x in hp.dates])
+        except RuntimeError:      # none of them has any NSE price
+            pass
     n = 0
     for call in calls:
+        if call["symbol"] in extra:
+            if not held:
+                continue
+            p, reg, dates = held
+        else:
+            p, reg, dates = main
         with store.tx():   # a trade's day is saved whole or not at all, so a restart can never repeat half of it
             sym = call["symbol"]
             if sym not in p.close.columns:
@@ -287,6 +304,10 @@ def _update_all(red_flag_check: bool, as_of: str | None, only: int | None) -> di
             if tradeplan.fix_exit_text(plan):
                 _upd(call["id"], plan=json.dumps(plan, default=str))
             mode = call["mode"]
+            if call["origin"] and _split_adjust(call, plan, dates[-1]):
+                call = {**call, **store.q1("SELECT * FROM calls WHERE id=?", (call["id"],))}
+            if plan.get("no_data"):
+                continue
             # First session strictly after the last processed date. A date that is not a session in the
             # panel (weekend / holiday manual entry) must not restart the walk from the first bar.
             start_i = bisect.bisect_right(dates, call["last_date"] or call["signal_date"])
@@ -355,8 +376,8 @@ def _update_all(red_flag_check: bool, as_of: str | None, only: int | None) -> di
                     part = max(1, int(round(call["qty"] * T1_BOOK_FRACTION)))
                     if not call["t1_done"] and h >= plan["target1"] and not _alerted(call["id"], "Target 1"):
                         event(call["id"], d, "alert", f"Target 1 Rs {plan['target1']} reached (high Rs {h:.2f}). Rule: sell "
-                              f"{min(part, call['qty_open'])} shares, then move your stop to your buy price "
-                              f"Rs {call['entry_price']:.2f}. Log the sale with \"I sold\".")
+                              f"{min(part, call['qty_open'])} shares, then move your stop to "
+                              f"{_base_words(call, plan)} Rs {holdings.base_price(call, plan):.2f}. Log the sale with \"I sold\".")
                     if (call["t1_done"] and not plan.get("_t2_done") and h >= plan["target2"]
                             and not _alerted(call["id"], "Target 2")):
                         event(call["id"], d, "alert", f"Target 2 Rs {plan['target2']} reached (high Rs {h:.2f}). Rule: sell "
@@ -374,12 +395,12 @@ def _update_all(red_flag_check: bool, as_of: str | None, only: int | None) -> di
                 _upd(call["id"], stop=stop, highest=highest, trail_stop=stop)
                 # first session on or after the entry date (a weekend manual entry counts from the next session)
                 entry_i = min(bisect.bisect_left(dates, call["entry_date"]), i) if call["entry_date"] else i
-                held = i - entry_i
-                if mode == "paper" and held >= TIME_EXIT_DAYS and not call["t1_done"]:
-                    _sell(call, d, c, call["qty_open"], f"Time exit (day {held}, Target 1 not reached)")
+                days_held = i - entry_i
+                if mode == "paper" and days_held >= TIME_EXIT_DAYS and not call["t1_done"]:
+                    _sell(call, d, c, call["qty_open"], f"Time exit (day {days_held}, Target 1 not reached)")
                     break
                 # cause analysis + averaging conditions when below entry
-                if c < call["entry_price"] * 0.95 and held >= 1:
+                if call["origin"] != "holding" and c < call["entry_price"] * 0.95 and days_held >= 1:
                     cause = _cause(p, reg, sym, i, entry_i)
                     lows = p.low[sym].iloc[max(0, i - 15):i + 1]
                     higher_low = len(lows) > 10 and lows.iloc[-5:].min() > lows.iloc[:-5].min()
@@ -397,11 +418,15 @@ def _update_all(red_flag_check: bool, as_of: str | None, only: int | None) -> di
                     _upd(call["id"], notes=json.dumps(flag))
                     call["notes"] = json.dumps(flag)
             if call["status"] in ("open", "planned"):
-                _upd(call["id"], last_date=dates[-1], last_price=float(p.raw_close[sym].iloc[-1]))
+                _upd(call["id"], last_date=dates[-1], last_price=float(p.raw_close[sym].dropna().iloc[-1]))
+                if call["origin"] == "holding":
+                    chk = holdings.assess(p, sym, call, plan, str(reg["state"].iloc[-1]))
+                    _upd(call["id"], notes=json.dumps({"date": dates[-1], "average_ok": chk["average_ok"], "check": chk}))
             elif call["status"] in ("closed", "expired") and last_i is not None:
                 # the call ended during this walk: record the session it ended on, not the previous bar
                 _upd(call["id"], last_date=dates[last_i], last_price=float(p.raw_close[sym].iloc[last_i]))
             n += 1
+    p, reg, dates = main
     # red-flag check for open positions (Tier-1 filings)
     if red_flag_check:
         today = date.fromisoformat(dates[-1])
@@ -415,21 +440,53 @@ def _update_all(red_flag_check: bool, as_of: str | None, only: int | None) -> di
     return {"updated": n, "data_date": dates[-1]}
 
 
+def _base_words(call: dict, plan: dict) -> str:
+    return "your buy price" if holdings.base_price(call, plan) == call["entry_price"] else "the price it had when you added it,"
+
+
+def _split_adjust(call: dict, plan: dict, upto: str) -> bool:
+    """A split or bonus after you added your own trade: more shares at a lower price. Without this, the lower
+    price would look like a crash through the stop."""
+    done = plan.get("adjusted") or []
+    acts = [a for a in store.q("SELECT ex_date, EXP(SUM(LN(factor))) f FROM corp_actions WHERE symbol=? AND ex_date>? AND ex_date<=? "
+                               "GROUP BY ex_date", (call["symbol"], max(call["signal_date"], call["entry_date"] or ""), upto))
+            if a["ex_date"] not in done and a["f"] and a["f"] > 0]
+    for a in acts:
+        f = a["f"]
+        px = store.q("SELECT close FROM prices WHERE symbol=? AND date>=? ORDER BY date LIMIT 1", (call["symbol"], a["ex_date"])) + \
+            store.q("SELECT close FROM prices WHERE symbol=? AND date<? ORDER BY date DESC LIMIT 1", (call["symbol"], a["ex_date"]))
+        if len(px) < 2 or not 0.6 * f <= px[0]["close"] / px[1]["close"] <= 1.6 * f:   # the price must confirm it
+            continue
+        for k in ("stop", "trail_stop", "highest", "entry_price"):
+            call[k] = round(call[k] * f, 4) if call[k] else call[k]
+        for k in ("stop", "target1", "target2", "signal_close", "no_chase_above"):
+            plan[k] = round(plan[k] * f, 2) if plan.get(k) else plan.get(k)
+        if plan.get("buy_zone"):
+            plan["buy_zone"] = [round(x * f, 2) for x in plan["buy_zone"]]
+        call["qty"], call["qty_open"] = int(round((call["qty"] or 0) / f)), int(round((call["qty_open"] or 0) / f))
+        plan["adjusted"] = done = done + [a["ex_date"]]
+        _upd(call["id"], plan=json.dumps(plan, default=str), **{k: call[k] for k in ("stop", "trail_stop", "highest", "entry_price", "qty", "qty_open")})
+        event(call["id"], a["ex_date"], "info", f"Split or bonus: now {call['qty_open']} shares, and every price level is "
+              f"multiplied by {f:.4g}. Your total cost is the same.")
+    return bool(acts)
+
+
 # ---------------------------------------------------------------- trades you add yourself
-def _own_plan(sym: str, price: float, qty: int, d: str) -> dict:
+def _own_plan(sym: str, price: float, qty: int, d: str, p=None) -> dict:
     """Stop and targets for a trade the user made: the active strategy's rules on the last close before the
-    purchase, which is what a pick bought that day would have had."""
+    purchase, which is what a pick bought that day would have had. `p`: a panel already loaded up to that close."""
     from . import signals
     from .config import DEFAULT_CAPITAL
-    from .strategies import BY_KEY
+    from .strategies import BY_KEY, signals as strat_signals
     key, m = signals.active_strategy()
     before = date.fromisoformat(d) - timedelta(days=1)
     short = f"Not enough NSE price history for {sym} before {d} to work out a stop-loss and targets."
-    try:
-        p = load_panel(symbols=[sym], start=(before - timedelta(days=560)).isoformat(), end=before.isoformat())
-    except RuntimeError:
-        raise ValueError(short) from None
-    compute_indicators(p)
+    if p is None:
+        try:
+            p = load_panel(symbols=[sym], start=(before - timedelta(days=560)).isoformat(), end=before.isoformat())
+        except RuntimeError:
+            raise ValueError(short) from None
+        compute_indicators(p)
     row = signals._row(p, sym)
     day = str(p.dates[-1].date())
     if not row["atr"] or not np.isfinite(row["close"]) or (before - date.fromisoformat(day)).days > 15:
@@ -445,6 +502,10 @@ def _own_plan(sym: str, price: float, qty: int, d: str) -> dict:
         plan, basis = build({**row, "close": price}), "your buy price"
     plan["stop_reason"] = (f"You added this trade. Its stop and targets follow the {name} rules, worked out from {basis}: "
                            f"stop {tradeplan.STOP_ATR}x ATR(14) below it (ATR = Rs {row['atr']:.2f}).")
+    fired = not BY_KEY[key].monthly and "sector" not in BY_KEY[key].filters and bool(strat_signals(BY_KEY[key], p)[0][sym].iloc[-1])
+    if fired:
+        plan["signal_fired"] = day
+        plan["stop_reason"] += f" The app's own buy signal fired on it on {day}."
     plan["position"].update(qty=qty, value=round(qty * price, 2), pct_capital=round(100 * qty * price / capital, 2),
                             max_loss=round(qty * (price - plan["stop"]), 2),
                             max_loss_pct=round(100 * qty * (price - plan["stop"]) / capital, 2))
@@ -493,7 +554,7 @@ def remove_own(call_id: int) -> None:
     call = store.q1("SELECT origin FROM calls WHERE id=?", (call_id,))
     if not call:
         raise CallNotFound("call not found")
-    if call["origin"] != "own":
+    if call["origin"] not in ("own", "holding"):
         raise ValueError("only a trade you added yourself can be removed")
     with store.tx() as c:
         c.execute("DELETE FROM call_events WHERE call_id=?", (call_id,))
@@ -514,6 +575,8 @@ def averaging_allowed(call: dict) -> tuple[bool, str]:
     current = flag.get("date") == call["last_date"]
     if current and flag.get("average_ok"):
         return True, ""
+    if call.get("origin") == "holding":
+        return False, (flag.get("check") or {}).get("add") or "no evening check yet: the app decides after the next update"
     return False, ("averaging conditions are not met on the latest check: the fall must be market-wide, "
                    "with a higher low and a close back above the 20-DMA"
                    + (f" (latest check: {flag['cause']})" if current and flag.get("cause") else ""))
@@ -559,8 +622,10 @@ def manual(call_id: int, action: str, price: float, qty: int | None = None, d: s
         _sell(call, d, price, qty, "Manual exit")
         if call["status"] == "open":   # a partial sale at a target books that target (1% leeway for the fill)
             plan = json.loads(call["plan"])
-            if not call["t1_done"] and price >= 0.99 * plan["target1"]:
-                new_stop = round(max(call["stop"] or 0, call["entry_price"]), 2)
+            if plan.get("no_data"):
+                pass
+            elif not call["t1_done"] and price >= 0.99 * plan["target1"]:
+                new_stop = round(max(call["stop"] or 0, holdings.base_price(call, plan)), 2)
                 _upd(call_id, t1_done=1, stop=new_stop, trail_stop=new_stop)
                 event(call_id, d, "target", f"Target 1 booked: sold {qty} @ Rs {price:.2f}")
             elif call["t1_done"] and not plan.get("_t2_done") and price >= 0.99 * plan["target2"]:
@@ -586,8 +651,11 @@ def manual(call_id: int, action: str, price: float, qty: int | None = None, d: s
     return store.q1("SELECT * FROM calls WHERE id=?", (call_id,))
 
 
+_NOT_HOLDING = "COALESCE(origin,'')<>'holding'"    # what you bought without the app is not its record
+
+
 def summary() -> dict:
-    closed = store.q("SELECT * FROM calls WHERE status='closed'")
+    closed = store.q(f"SELECT * FROM calls WHERE status='closed' AND {_NOT_HOLDING}")
     out = {"closed": len(closed)}
     if closed:
         pnl = [(c["realized"] - c["entry_price"] * c["qty"] - c["charges"]) for c in closed]
@@ -597,7 +665,7 @@ def summary() -> dict:
         out.update(win_rate=len(wins) / len(closed), avg_win=float(np.mean(wins)) if wins else 0,
                    avg_loss=float(np.mean(losses)) if losses else 0, total_pnl=float(sum(pnl)),
                    expectancy=float(np.mean(rets)))
-    out["open"] = store.q1("SELECT COUNT(*) n FROM calls WHERE status='open'")["n"]
+    out["open"] = store.q1(f"SELECT COUNT(*) n FROM calls WHERE status='open' AND {_NOT_HOLDING}")["n"]
     out["planned"] = store.q1("SELECT COUNT(*) n FROM calls WHERE status='planned'")["n"]
     return out
 
@@ -636,7 +704,9 @@ def dashboard(date_from: str | None = None, date_to: str | None = None) -> dict:
         where.append("signal_date <= ?")
         args.append(dto)
     sql = "SELECT * FROM calls" + (" WHERE " + " AND ".join(where) if where else "")
-    rows = store.q(sql + " ORDER BY signal_date DESC, id DESC", tuple(args))
+    listed = store.q(sql + " ORDER BY signal_date DESC, id DESC", tuple(args))
+    rows = [c for c in listed if c["origin"] != "holding"]
+    listed = [c for c in listed if c["origin"] != "holding" or c["status"] == "closed"]
     target_ids = {r["call_id"] for r in store.q("SELECT DISTINCT call_id FROM call_events WHERE kind='target'")}
 
     triggered = [c for c in rows if c["entry_date"] is not None]
@@ -648,7 +718,7 @@ def dashboard(date_from: str | None = None, date_to: str | None = None) -> dict:
     stop_hits = [c for c in closed if _stop_hit(c)]
 
     calls = []
-    for c in rows:
+    for c in listed:
         r = {"pnl": None, "ret": None}
         r.update({k: c[k] for k in ("id", "symbol", "origin", "status", "signal_date", "entry_date", "entry_price",
                                     "qty", "exit_reason", "last_price")})
@@ -729,6 +799,9 @@ def next_steps(call: dict, plan: dict, events: list[dict], held: int | None) -> 
         return out
     if status != "open":
         return out
+    holding = call.get("origin") == "holding"
+    if plan.get("no_data"):
+        return [{"level": "wait", "title": "Recorded only", "detail": plan["no_data_reason"]}]
     # Live alerts are raised once per level, so they stay on the to-do list until the sale is logged.
     alerts = [e["message"] for e in events if e["kind"] == "alert"]
     def pending(prefix):  # noqa: E306
@@ -745,7 +818,7 @@ def next_steps(call: dict, plan: dict, events: list[dict], held: int | None) -> 
             out.append({"level": "act", "title": "Exit this position", "detail": msg})
         elif k == "target" and live and msg.startswith("Target 1"):
             out.append({"level": "act", "title": f"Raise your stop-loss to {rs(call['stop'])}",
-                        "detail": msg + ". Move the stop to your buy price: modify your stop-loss order (or GTT) "
+                        "detail": msg + f". Move the stop to {rs(call['stop'])}: modify your stop-loss order (or GTT) "
                                         "at the broker. The trailing stop starts now."})
         elif k in ("trail", "regime"):
             out.append({"level": "act", "title": f"Raise your stop-loss to {rs(call['stop'])}",
@@ -755,6 +828,12 @@ def next_steps(call: dict, plan: dict, events: list[dict], held: int | None) -> 
                 ". Stop moved to the buy price, so this trade can no longer lose money." if "Target 1" in msg else ".")})
         elif k == "cause" and "MET" in msg:
             out.append({"level": "info", "title": "Averaging allowed (one time)", "detail": msg})
+    if holding:
+        chk = (json.loads(call["notes"]) if (call["notes"] or "").startswith("{") else {}).get("check") or {}
+        if not any(s["level"] == "act" for s in out):
+            out.append({"level": "act" if chk.get("verdict") == "ADD" else "wait", "title": chk.get("title", "Hold"),
+                        "detail": chk.get("detail", "Its first check runs with the next update.")})
+        return out
     if held is not None and not call["t1_done"]:
         if held >= TIME_EXIT_DAYS - 5:
             out.append({"level": "act" if held >= TIME_EXIT_DAYS else "info",
@@ -791,7 +870,8 @@ def positions(recent_days: int = 7) -> list[dict]:
         pos = plan.get("position") or {}
         out.append({
             "id": c["id"], "symbol": c["symbol"], "name": c["name"], "status": c["status"], "mode": c["mode"],
-            "origin": c["origin"],
+            "origin": c["origin"], "signal_fired": plan.get("signal_fired"), "no_data": bool(plan.get("no_data")),
+            "check": (json.loads(c["notes"]) if (c["notes"] or "").startswith("{") else {}).get("check"),
             "strategy": c["strategy"], "industry": plan.get("industry"), "signal_date": c["signal_date"],
             "entry_date": c["entry_date"], "entry_price": c["entry_price"], "qty": c["qty"] or pos.get("qty"),
             "qty_open": c["qty_open"], "stop": c["stop"], "last_price": c["last_price"], "last_date": c["last_date"],
