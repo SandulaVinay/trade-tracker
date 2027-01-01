@@ -1,9 +1,10 @@
-"""Export the latest backtest results (one per strategy) to seed/backtests.json, and each strategy's past
+"""Export the latest backtest results (one per strategy) to seed/backtests.json, the Nifty 500 closes to
+seed/index_history.json, and each strategy's past
 record on every stock (every buy signal it gave since 2021, traded by the same rules) to seed/stock_records.json.
 
 Run on the local copy that has full NSE history, after Strategy Lab -> Run backtests:
     python scripts/export_seed.py
-Commit the file; fresh cloud servers import it on first start (they keep too little history to backtest).
+Commit the files; fresh cloud servers import it on first start (they keep too little history to backtest).
 """
 import json
 import sys
@@ -30,7 +31,19 @@ def main() -> None:
     path = SEED_DIR / "backtests.json"
     path.write_text(json.dumps(out), encoding="utf8")
     print(f"Wrote {len(rows)} strategies to {path} (active {out['active_strategy']}, winner {out['backtest_winner']})")
+    export_index_history()
     export_stock_records()
+
+
+def export_index_history() -> None:
+    """Nifty 500 closes since 2021, for the "strategy or index" chart: a cloud server keeps only ~1.5 years."""
+    from tt.backtest import FIRST_TRADABLE
+    from tt.config import REGIME_INDEX
+    rows = store.q("SELECT date, close FROM index_prices WHERE name=? AND date >= ? ORDER BY date", (REGIME_INDEX, FIRST_TRADABLE))
+    path = SEED_DIR / "index_history.json"
+    path.write_text(json.dumps({"name": REGIME_INDEX, "source": "NSE daily index close files (ind_close_all)",
+                                "close": {r["date"]: r["close"] for r in rows}}, separators=(",", ":")), encoding="utf8")
+    print(f"Wrote {len(rows)} closes to {path} ({path.stat().st_size // 1024} KB)")
 
 
 def export_stock_records() -> None:

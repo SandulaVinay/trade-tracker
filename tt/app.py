@@ -12,11 +12,13 @@ from datetime import date, datetime, timedelta
 from uuid import uuid4
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import analysis, backup, chat, cloud, holdings, data_sync, history, live, llm, pdf, signals, store, tracker, tradeplan
+from . import analysis, backup, charts, chat, cloud, holdings, data_sync, history, live, llm, pdf, signals, store, tracker, tradeplan
+from .backtest import FIRST_TRADABLE
 from .config import (DAILY_SCAN_HOUR_IST, DAILY_SCAN_MINUTE_IST, DEFAULT_CAPITAL, REPORTS_DIR, WEB_DIR)
 from .strategies import BY_KEY, CATALOG
 
@@ -31,6 +33,7 @@ async def lifespan(app_: FastAPI):
 
 
 app = FastAPI(title="Trade Tracker", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=1000)      # the chart data and scripts shrink to about a quarter
 
 
 def _friendly_error(exc: Exception, rid: str, chat: bool = False) -> str:
@@ -413,7 +416,7 @@ def _next_session(d: str | None) -> str | None:
 
 @app.get("/api/live")
 def live_all():
-    """Live buy/wait/skip/hold check for today's pick and every planned or open trade."""
+    """Live check of the shares you hold for real (open, real-money trades with NSE prices)."""
     return live.check_all()
 
 
@@ -446,6 +449,18 @@ def home():
                      "win_rate": full.get("win_rate"), "expectancy": full.get("expectancy"),
                      "cagr": full.get("cagr_after_cost_tax"), "bench_cagr": full.get("bench_cagr")},
     }
+
+
+@app.get("/api/visuals")
+def visuals():
+    """Numbers for the charts on Today and My trades. Separate from /api/home so the page shows first."""
+    return charts.dashboard((signals.latest_scan() or {}).get("regime") or {})
+
+
+@app.get("/api/series")
+def series(symbols: str, days: int = 120):
+    """Split-adjusted closing prices, for the small price charts."""
+    return charts.series([x.strip().upper() for x in symbols.split(",") if x.strip()], days)
 
 
 @app.get("/api/scans")
@@ -645,12 +660,14 @@ def backtests():
     for r in rows:
         params = json.loads(r["params"])
         eq = params.pop("equity", [])
+        eq = [e for e in eq if e[0] >= FIRST_TRADABLE] or eq     # before that it only warms up, holding cash
         step = max(1, len(eq) // 250)
         s = BY_KEY.get(r["strategy"])
         trades = store.loads(r["trades"])
         out.append({"strategy": r["strategy"], "name": s.name if s else r["strategy"], "description": s.description if s else "",
                     "rules": s.rules if s else [], "run_at": r["run_at"], "params": params,
-                    "metrics": json.loads(r["metrics"]), "equity": eq[::step],
+                    "metrics": json.loads(r["metrics"]), "equity": eq if r["strategy"] == active else eq[::step],
+                    "bench": charts.benchmark([e[0] for e in eq], eq[0][1]) if r["strategy"] == active and eq else [],
                     "trades": trades if r["strategy"] == active else [], "trades_sample": trades[-40:]})
         if r["strategy"] == active:
             active_trades = trades

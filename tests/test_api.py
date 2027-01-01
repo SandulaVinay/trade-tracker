@@ -1017,3 +1017,61 @@ def test_split_does_not_look_like_a_crash(api):
             with store.tx() as c:
                 c.execute("DELETE FROM corp_actions WHERE symbol='CCC' AND ex_date=?", (d,))
             api.delete(f"/api/calls/{old['id']}")
+
+
+# ---------------------------------------------------------------- numbers behind the charts (tt/charts.py)
+def test_chart_numbers_agree_with_the_app(api):
+    """The value chart must end at the same worth and cost the holdings list shows, and a split must not bend it."""
+    close = _last_close("CCC")
+    api.post("/api/holdings", json={"text": f"CCC 9 {close * 2}\nBSEONLY 10 60.5 55.25"})
+    now = datetime.fromisoformat(_last_session()).replace(hour=19, tzinfo=config.IST)
+    try:
+        v = api.get("/api/visuals").json()
+        w, mine = v["worth"], store.q("SELECT symbol, qty_open, entry_price, last_price FROM calls WHERE status='open' AND mode='live' AND symbol!='BSEONLY'")
+        assert "BSEONLY" in w["left_out"] and "CCC" not in w["left_out"]
+        assert w["value"][-1] == pytest.approx(sum(r["qty_open"] * _last_close(r["symbol"]) for r in mine), abs=1)
+        assert w["cost"] == pytest.approx(sum(r["qty_open"] * r["entry_price"] for r in mine), abs=0.1)
+        assert len(w["dates"]) == len(w["value"]) and len(v["market"]["dates"]) == len(v["market"]["index"]) == len(v["market"]["average"])
+        assert v["spark"]["close"]["CCC"][-1] == pytest.approx(close, abs=0.01)
+
+        s = api.get("/api/series", params={"symbols": "ccc, NOSUCH", "days": 30}).json()
+        assert list(s["close"]) == ["CCC"] and len(s["dates"]) == len(s["close"]["CCC"]) >= 30
+        before = s["close"]["CCC"][-1]
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(store, "now_ist", lambda: now)
+            d = add_session({"CCC": (close / 2, close / 2, close / 2, close / 2)})
+            with store.tx() as c:
+                c.execute("INSERT INTO corp_actions VALUES ('CCC',?,'Bonus 1:1',0.5,'u','x')", (d,))
+            after = api.get("/api/series", params={"symbols": "CCC", "days": 30}).json()["close"]["CCC"]
+            assert after[-2] == pytest.approx(before / 2, abs=0.02) and after[-1] == pytest.approx(close / 2, abs=0.02)
+    finally:
+        with store.tx() as c:
+            c.execute("DELETE FROM corp_actions WHERE symbol='CCC'")
+        for sym in ("CCC", "BSEONLY"):
+            if _hold(sym):
+                api.delete(f"/api/calls/{_hold(sym)['id']}")
+
+
+def test_running_profit_ends_at_the_dashboard_number():
+    """Bought 9, a third sold at Target 1, the rest still open: the chart's last point is the profit after charges."""
+    from tt import charts
+    days = [r["date"] for r in store.q("SELECT DISTINCT date FROM prices WHERE symbol='DDD' ORDER BY date DESC LIMIT 6")][::-1]
+    px = {r["date"]: r["close"] for r in store.q("SELECT date, close FROM prices WHERE symbol='DDD'")}
+    row = {"id": -1, "symbol": "DDD", "status": "open", "entry_date": days[1], "entry_price": 100.0, "qty_open": 6, "exit_date": None, "charges": 7.0}
+    ev = [{"call_id": -1, "date": days[1], "kind": "fill", "price": 100.0, "qty": 9}, {"call_id": -1, "date": days[3], "kind": "target", "price": 120.0, "qty": 3}]
+    p = charts.paper_pnl([row], ev)
+    assert p["dates"] == days[1:]
+    assert p["value"][0] == pytest.approx(9 * (px[days[1]] - 100) - 7, abs=1)
+    assert p["value"][-1] == pytest.approx(3 * 20 + 6 * (px[days[-1]] - 100) - 7, abs=1)
+    c = {"realized": 360.0, "entry_price": 100.0, "qty": 9, "qty_open": 6, "last_price": px[days[-1]], "charges": 7.0}
+    assert p["value"][-1] == pytest.approx(tracker._open_pnl(c), abs=1)
+
+
+def test_index_line_starts_level_with_the_strategy():
+    from tt import charts
+    d = json.loads((config.SEED_DIR / "index_history.json").read_text(encoding="utf8"))
+    days = ["2021-01-04", "2022-01-03", "2023-12-29"]
+    got = charts.benchmark(days, 1_000_000)
+    assert got[0] == 1_000_000
+    assert got[1:] == [pytest.approx(1_000_000 * d["close"][x] / d["close"][days[0]], abs=1) for x in days[1:]]
+    assert charts.benchmark([], 1) == []

@@ -682,6 +682,15 @@ def _range_date(value: str | None, label: str) -> str | None:
     return value
 
 
+def _booked(c: dict) -> float:
+    """Profit on the shares already sold from a trade that is still open."""
+    return (c["realized"] or 0) - (c["entry_price"] or 0) * ((c["qty"] or 0) - (c["qty_open"] or 0))
+
+
+def _open_pnl(c: dict) -> float:
+    return _booked(c) + (c["last_price"] - c["entry_price"]) * (c["qty_open"] or 0) - (c["charges"] or 0)
+
+
 def _call_pnl(c: dict) -> float:
     return ((c["realized"] or 0) - (c["entry_price"] or 0) * (c["qty"] or 0)
             - (c["charges"] or 0))
@@ -728,17 +737,19 @@ def dashboard(date_from: str | None = None, date_to: str | None = None) -> dict:
             r["pnl"] = round(pnl, 2)
             r["ret"] = pnl / cost if cost else None
         elif c["status"] == "open" and c["entry_price"] and c["last_price"]:
-            r["ret"] = c["last_price"] / c["entry_price"] - 1
+            r["pnl"] = round(_open_pnl(c), 2)
+            r["ret"] = r["pnl"] / (c["entry_price"] * c["qty"]) if c["qty"] else None
         if c["status"] == "cancelled" and c.get("skip_reason"):
             r["skip_reason"] = c["skip_reason"]
             r["whatif"] = json.loads(c["whatif"]) if c.get("whatif") else None
         calls.append(r)
 
     invested = sum((c["entry_price"] or 0) * (c["qty"] or 0) for c in triggered)
-    realized = sum(_call_pnl(c) for c in closed)
+    # shares already sold at a target count as booked, though the trade is still open
+    realized = sum(_call_pnl(c) for c in closed) + sum(_booked(c) for c in open_calls)
     priced_open = [c for c in open_calls if all(c[k] is not None for k in ("last_price", "qty_open", "entry_price"))]
     open_value = sum(c["last_price"] * c["qty_open"] for c in priced_open)
-    unrealized = open_value - sum(c["entry_price"] * c["qty_open"] for c in priced_open)
+    unrealized = open_value - sum(c["entry_price"] * c["qty_open"] for c in priced_open) - sum(c["charges"] or 0 for c in priced_open)
     return {
         "range": {"from": dfrom, "to": dto}, "total_calls": len(rows), "triggered": len(triggered),
         "not_triggered": len(not_triggered), "pending": len(pending), "open": len(open_calls),

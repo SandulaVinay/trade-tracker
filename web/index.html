@@ -5,24 +5,35 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>Trade Tracker</title>
-<link rel="stylesheet" href="style.css?v=14">
+<script>
+// before the first paint, so the page never flashes in the wrong colours
+(function () { var t; try { t = localStorage.getItem("theme"); } catch (e) {}
+  document.documentElement.dataset.theme = t || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"); })();
+</script>
+<link rel="stylesheet" href="style.css?v=20">
 </head>
 <body>
-<header class="appbar">
-  <div class="appbar-in">
-    <div class="brand">
-      <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l5-5 4 4 8-8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M15 8h5v5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      <span>Trade Tracker</span>
-    </div>
-    <div id="statusbar" class="statusbar"></div>
+<aside class="side on-dark">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l5-5 4 4 8-8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M15 8h5v5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span>Trade Tracker</span>
   </div>
   <nav class="nav" id="tabs" aria-label="Sections">
-    <button type="button" data-tab="today"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11l8-7 8 7v9H4z"/></svg><span>Today</span></button>
-    <button type="button" data-tab="trades"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>My trades</span></button>
+    <button type="button" data-tab="today"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h7v9H4zM13 4h7v5h-7zM13 11h7v9h-7zM4 15h7v5H4z"/></svg><span>Today</span></button>
+    <button type="button" data-tab="trades"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16v12H4zM9 7V4h6v3M4 12h16"/></svg><span>My trades</span></button>
     <button type="button" data-tab="stocks"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><span>Stocks</span></button>
     <button type="button" data-tab="results"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V11M12 20V5M19 20v-6"/></svg><span>Results</span></button>
     <button type="button" data-tab="chat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v10H9l-4 4z"/></svg><span>Ask</span></button>
   </nav>
+  <div class="side-foot">
+    <button type="button" id="footData">Data &amp; backups</button>
+    <button type="button" id="btnTheme">Dark mode</button>
+  </div>
+</aside>
+<div class="page">
+<header class="top">
+  <h1 id="topTitle">Today</h1>
+  <div id="statusbar" class="statusbar"></div>
 </header>
 <main>
   <div id="jobbar" class="jobbar hidden"></div>
@@ -32,10 +43,7 @@
   <section id="tab-results" class="tab" aria-label="Results"></section>
   <section id="tab-chat" class="tab" aria-label="Ask">
     <div class="chat">
-      <div class="chat-head">
-        <h1 class="page-title">Ask</h1>
-        <p class="lead">Ask about any NSE stock or your trades. Type <kbd>/</kbd> to see commands.</p>
-      </div>
+      <div class="asks" id="asks" role="group" aria-label="Common questions"></div>
       <div id="chatlog" class="chatlog" role="log" aria-live="polite" aria-label="Chat messages"></div>
       <form id="chatform" class="chatform">
         <div class="chatinwrap">
@@ -49,6 +57,11 @@
   </section>
   <section id="tab-data" class="tab" aria-label="Data and sources"></section>
 </main>
+<footer class="foot">
+  Rules-based analysis of NSE data. Not investment advice and not SEBI-registered research. You make the final decision.
+  <span class="foot-links"><button type="button" class="linkish" data-goto="data">Data &amp; backups</button><button type="button" class="linkish" data-theme-btn>Dark mode</button></span>
+</footer>
+</div>
 <div id="modal" class="modal hidden">
   <div class="modal-box" id="modalbox" role="dialog" aria-modal="true" aria-label="Details" tabindex="-1">
     <button type="button" class="x" id="modalx" aria-label="Close" title="Close (Esc)">×</button>
@@ -56,10 +69,7 @@
   </div>
 </div>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
-<footer class="foot">
-  Rules-based analysis of NSE data. Not investment advice and not SEBI-registered research. You make the final decision.
-  · <a href="#" id="footData">Data &amp; sources</a>
-</footer>
-<script src="app.js?v=14"></script>
+<script src="charts.js?v=20"></script>
+<script src="app.js?v=20"></script>
 </body>
 </html>

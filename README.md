@@ -88,7 +88,7 @@ A progress bar on every screen shows the stage and the percentage done. The shar
 1. Sign up at [neon.com](https://neon.com) (free plan, no card) and create a project. Region: **AWS US East (Ohio)**, the same place as the Render server.
 2. Press **Connect** in the project and copy the connection string (it starts with `postgresql://`). It contains a password: don't post it in a chat or commit it.
 3. In Render, open the service, then **Environment**, and add `TT_DATABASE_URL` with that string as the value. Save and deploy.
-4. In the app, open **Data & sources** at the bottom of any page. It should say **Saved in your own database**.
+4. In the app, open **Data & backups** at the bottom of any page. It should say **Saved in your own database**.
 
 How it works (`tt/cloud.py`): SQLite stays the working database. Every change to a trade, skip, scan, watchlist entry, setting or chat message is noted and sent to Neon, before the page confirms it. On an empty disk everything is loaded back before any other work, and nothing is rebuilt while the saved trades can't be loaded. If two copies run at once, as in a deploy, the one that is behind is refused and loads the newer entries. Set the link on one server only. The app connects only when something changed, so the free database can sleep.
 
@@ -110,22 +110,24 @@ With the database connected, the server backs up every trade, skip, scan, watchl
 - **weekly:** Friday 21:00 IST, after the evening scan, or as soon as the server is next up;
 - **before a restore:** so a restore can be undone.
 
-The newest 3 of each kind are kept in the database. The oldest is deleted only after a new one is stored and has been read back correctly. **Data & sources** lists them with **Download** and **Restore**, and can restore from a file. These backups live in the same Neon project as the data, so download one now and then, or run `python scripts/save_live_copy.py`: it asks for the site's password and saves a copy in `data/backups/` on your computer (newest 3 kept). That script also works on versions from before this feature.
+The newest 3 of each kind are kept in the database. The oldest is deleted only after a new one is stored and has been read back correctly. **Data & backups** lists them with **Download** and **Restore**, and can restore from a file. These backups live in the same Neon project as the data, so download one now and then, or run `python scripts/save_live_copy.py`: it asks for the site's password and saves a copy in `data/backups/` on your computer (newest 3 kept). That script also works on versions from before this feature.
 
 `seed/history.zip` ages: each trading day adds two small downloads to a restart. Refresh it every few months on an up-to-date local copy with `python scripts/export_history.py`, then commit it.
 
 ## Screens
 
-On a phone the five sections sit in a bottom bar; on a computer they are tabs under the header.
+On a phone the five sections sit in a bottom bar; on a computer they are a menu on the left. A new visit always opens on Today. **Dark mode** is in the menu (and the footer on a phone); until you choose, it follows your device.
+
+The charts are plain SVG drawn by `web/charts.js`: no chart library, no outside service, nothing to pay for. Point at a chart, or focus it and use the arrow keys, to read exact values. Gains and losses always carry a sign as well as a colour.
 
 | Screen | What it does |
 |---|---|
-| Today | Market health in one line, a **What to do** list, and the **trade ticket** for a new pick. The ticket shows the buy price, stop-loss, both targets, share count, the most you can lose, four steps for placing the order, and the checks the stock passed. It explains the pick: **Why this stock** (trend, the dip or breakout that triggered it, how it ranked against the other signals, and the strategy's tested record), **Strategy** (what it does, with the full rules folded away), **Past trades in this stock** (every earlier buy signal this stock gave under the same strategy since 2021, or since it had 200 sessions of history, traded with the same entry, stop, targets and exits, one position at a time: times bought, how many won and lost with the average gain and loss, best, worst, and the last 5 trades), and **Buy conditions**: every rule it passed, with the actual value, grouped as liquid uptrend, buy signal, market and portfolio, and company checks. Stock checks on the Stocks screen show the same conditions, so you can see which rules a stock misses. The chat's `today` answer and the PDF carry the same explanation. It has **Copy order details**, **I bought it** and **Skip this trade** buttons. **Skip this trade** asks why (pick a reason, add details). The app then follows the skipped plan with the same paper-trade rules: same buy zone, stop, targets, trailing and time exit, after charges. My trades shows each skip's "if taken" result, the trade details say whether skipping saved you a loss or cost you a profit, and Results has **Your skipped trades**: how many would have won or lost, the total, and a breakdown by your reason. In chat: `skip 12 because the price ran away` and `skipped`. A **Live check** card on top covers only the shares you really hold: *sell*, *book profit* or *hold* (see Live check below). Below the ticket, each open trade shows a price ladder (stop → buy → targets, with today's price), P&L and its next step |
-| My trades | Every pick and what happened to it, with win/loss counts, P&L and a date filter. Tap a trade for its history and to log a sale, an add, or that you hold it with real money |
-| Stocks | Check any NSE stock against the rules (buy / wait / avoid, with levels), your watchlist, stocks close to a buy signal, and stocks near a 52-week high |
-| Results | Paper record against the 30-trade goal, what the backtest says to expect, yearly return against the Nifty 500, and (folded away) the strategy comparison, **Run backtests** and every backtest trade |
+| Today | In order of importance: **what your shares are worth** now against what you paid, with a 3-month, 6-month or 1-year chart; **Do today** (anything to sell, book or buy, and which weak stocks not to average); four headline tiles; the **trade ticket** when there is a new pick; **Where each stock stands** (every open trade on one percent scale: room before the sell price, and distance to the targets; sort it, or switch between your shares and the app's paper trades); a money map, gain and loss by stock, the market, and money by industry. The ticket shows the price chart with its levels, the buy price, stop-loss, both targets, share count, the most you can lose, four steps for placing the order, and the checks the stock passed. It explains the pick: **Why this stock** (trend, the dip or breakout that triggered it, how it ranked against the other signals, and the strategy's tested record), **Strategy** (what it does, with the full rules folded away), **Past trades in this stock** (every earlier buy signal this stock gave under the same strategy since 2021, or since it had 200 sessions of history, traded with the same entry, stop, targets and exits, one position at a time: times bought, how many won and lost with the average gain and loss, best, worst, and the last 5 trades), and **Buy conditions**: every rule it passed, with the actual value, grouped as liquid uptrend, buy signal, market and portfolio, and company checks. Stock checks on the Stocks screen show the same conditions, so you can see which rules a stock misses. The chat's `today` answer and the PDF carry the same explanation. It has **Copy order details**, **I bought it** and **Skip this trade** buttons. **Skip this trade** asks why (pick a reason, add details). The app then follows the skipped plan with the same paper-trade rules: same buy zone, stop, targets, trailing and time exit, after charges. My trades shows each skip's "if taken" result, the trade details say whether skipping saved you a loss or cost you a profit, and Results has **Your skipped trades**: how many would have won or lost, the total, and a breakdown by your reason. In chat: `skip 12 because the price ran away` and `skipped`. The live check covers only the shares you really hold: *sell*, *book profit* or *hold* (see Live check below) |
+| My trades | Every pick and what happened to it, with win/loss counts, P&L (booked and open, after charges), the running profit of the app's picks, the result of each trade and a date filter. Shares you held before have a card each: when to sell, and when to average. Tap a trade for its history and to log a sale, an add, or that you hold it with real money |
+| Stocks | Check any NSE stock against the rules (buy / wait / avoid, with a chart of its levels), stocks close to a buy signal and your watchlist with small price charts, and stocks near a 52-week high |
+| Results | Paper record against the 30-trade goal, what the backtest says to expect, ₹10 lakh in the strategy against the Nifty 500, falls from the peak, the return of every month, how single trades ended and why, every tested rule set by return and worst fall, and (folded away) the strategy comparison, **Run backtests** and every backtest trade |
 | Ask | Chat: `analyse TCS`, `pdf today`, `holdings`, `bought 12 at 1450`, `ABDL now`, `ABDL 812`, `live`, `/` for commands |
-| Data & sources | Linked from the NSE date in the header and the footer: sync log, rejected files and source tiers |
+| Data & backups | Linked from the menu, the NSE date at the top and the footer: sync log, rejected files and source tiers |
 
 ## Live check (market hours)
 
@@ -144,7 +146,7 @@ The card on Today lists only shares you hold with real money. For a new pick you
 | Bought, otherwise | **Hold** |
 
 Where it appears:
-- **Today screen:** a card for today's pick and every open or planned trade. It refreshes every 30 seconds while the market is open and the page is visible. Each row has a box for the price you see in your broker app.
+- **Today screen:** live prices feed **Do today**, the value of your shares and **Where each stock stands**, every 30 seconds while the market is open and the page is visible. **Check a price yourself** takes the price you see in your broker app.
 - **Chat:** `ABDL now` (live price), `ABDL 812` or `should I buy ABDL at 812` (your price), `live` (everything).
 - **Alerts:** **Turn on alerts** shows a browser notification when a row changes to buy, book profit, sell or skip. Alerts only work while the page is open.
 
@@ -267,12 +269,13 @@ Environment variables:
 ```
 tt/         backend (FastAPI app, NSE client, sync, market panel, strategies, backtest,
             signals, trade plan, tracker, company checks, confidence scoring, PDF, chat, LLM)
-web/        single-page frontend (vanilla JS, no build step)
+web/        single-page frontend (vanilla JS, no build step): app.js (screens), charts.js (SVG charts), style.css
 tests/      test_core.py (calculations), test_api.py (offline end-to-end API/tracker), test_cloud.py (wiped disk, saving)
 seed/       backtests.json: backtest results from full local history, loaded on fresh servers
+            index_history.json: official Nifty 500 closes since 2021, for the strategy-or-index chart
 scripts/    save_live_copy.py: save the live site's trades and skips on this computer
             export_history.py: refresh seed/history.zip (price history for fast restarts)
-            export_seed.py: re-export seed/backtests.json after running backtests locally
+            export_seed.py: re-export the seed files after running backtests locally
             entry_study.py: compare entry rules (buy at the open vs limit orders vs dips)
 render.yaml documented Render settings
 HANDOFF.md  project status, decisions, open items and next steps
@@ -293,4 +296,4 @@ HANDOFF.md  project status, decisions, open items and next steps
 python -m pytest -q
 ```
 
-107 tests: core calculations (charges, tax, trade-plan levels, expiry, confidence, corporate actions, price cross-check, password gate, synthetic backtest, relative strength, quality check, portfolio caps, live-trade target booking, averaging guard, live check, entry rules, pick explanation, per-stock record, skip reasons and what-if, holdings) and offline end-to-end API and tracker flows, including the catch-up of missed sessions. The tests never touch the network or the real database.
+111 tests: core calculations (charges, tax, trade-plan levels, expiry, confidence, corporate actions, price cross-check, password gate, synthetic backtest, relative strength, quality check, portfolio caps, live-trade target booking, averaging guard, live check, entry rules, pick explanation, per-stock record, skip reasons and what-if, holdings, chart numbers) and offline end-to-end API and tracker flows, including the catch-up of missed sessions. The tests never touch the network or the real database.

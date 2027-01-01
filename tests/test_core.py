@@ -334,6 +334,15 @@ def test_dashboard_counts(dashboard_seed):
     assert d["calls"] and d["calls"][0]["signal_date"] == "2020-01-02"
 
 
+def test_dashboard_counts_profit_already_booked_on_an_open_trade(dashboard_seed):
+    """A third sold at Target 1 is booked profit even while the rest is still held; charges come off the open part."""
+    dashboard_seed.add_call("DBK", "open", entry_date="2020-01-03", entry_price=100, qty=9, qty_open=6, realized=360,
+                            charges=10, last_price=110)
+    d = _api_client().get("/api/dashboard", params={"from": "2020-01-01", "to": "2020-01-10"}).json()
+    assert (d["realized_pnl"], d["unrealized_pnl"], d["net_pnl"]) == (60, 50, 110)
+    assert d["calls"][0]["pnl"] == 110 and abs(d["calls"][0]["ret"] - 110 / 900) < 1e-3
+
+
 def test_dashboard_date_filter_and_validation(dashboard_seed):
     s = dashboard_seed
     inside = s.add_call("DAIN", "planned", signal_date="2020-01-02")

@@ -8,7 +8,7 @@ Last updated **14 Dec 2026**. Read this first when picking the project up. For u
 |---|---|
 | Code | Branch `rebuild/quant-trade-tracker`, pushed. Commits `a9b24ef` (rebuild) and `be59c76` (login and Render support), plus this docs commit |
 | Pull requests | PR #1 (rebuild) and the 30 Nov follow-up PR (strategy rules + dashboard redesign) are **merged into `main`**. The branch `rebuild/quant-trade-tracker` is kept because Render deploys from it |
-| Tests | `python -m pytest -q` gives **107 passed** (106 and 1 skipped without `psycopg`) (all offline) |
+| Tests | `python -m pytest -q` gives **111 passed** (110 and 1 skipped without `psycopg`) (all offline) |
 | Live site | https://trade-tracker-nse.onrender.com: Render **free** Web Service `trade-tracker-nse` (id `srv-dc28hlt6e07s73b32rlg`, Ohio), deployed from the branch above. Login: any username plus `TT_PASSWORD` from the service's Environment tab |
 | Other Render service | `ttd-1` (Docker) already existed in the account; untouched |
 | Local copy | Full history Jan 2020 – 2 Dec 2026 in `data/tracker.db` (~570 MB, git-ignored). **The local app is not running now.** Start it with `python -m tt.app` |
@@ -133,13 +133,13 @@ python -m tt.data_sync                # catch up NSE history manually
 ```
 
 ```powershell
-python -m pytest -q                   # 107 tests, offline
+python -m pytest -q                   # 111 tests, offline
 ```
 
 **Refreshing the live site's backtest results:**
 1. Locally, open Strategy Lab → **Run backtests**.
 2. Run `python scripts/export_seed.py`.
-3. Commit `seed/backtests.json` and push. Render redeploys from `rebuild/quant-trade-tracker` and imports it on first start.
+3. Commit the changed files in `seed/` and push. Render redeploys from `rebuild/quant-trade-tracker` and imports it on first start.
 
 **Deploy branch:** the live service deploys from `rebuild/quant-trade-tracker`, not `main`. Keep that branch, or switch the branch in Render → Settings before deleting it.
 
@@ -154,3 +154,10 @@ python -m pytest -q                   # 107 tests, offline
 ## Holdings (1 Jan 2027)
 
 `tt/holdings.py` follows shares bought without a signal (`calls.origin = 'holding'`): levels from the close on the day they are added, one answer each evening, kept out of the record and the 8 places. Entered under My trades -> Add many at once. The owner's own list is in `data/holdings.txt` (git-ignored: keep it out of the repository).
+
+## Redesign (1 Jan 2027)
+
+- New look for every screen: left menu, light and dark, most important things first on Today. All charts are hand-written SVG in `web/charts.js` (no library); the colours were checked for colour-blind readers in both modes.
+- `tt/charts.py` feeds them through `/api/visuals` and `/api/series`. Read-only and split-adjusted, from stored prices; nothing is downloaded.
+- **Worth of my shares** uses the shares held now at past closes (buy dates are often unknown), so it is not a record of the account. Shares without NSE prices are left out and the page says so.
+- Fixed on the way: profit already booked at a target on a trade that is still open was missing from My trades; open profit is now after charges.
